@@ -55,6 +55,8 @@ class Spec:
 TIMEOUT_CHOICES = (("continue", "Bỏ qua, chạy tiếp"), ("next_loop", "Sang vòng lặp mới"),
                    ("stop", "Dừng macro"))
 BUTTONS = (("left", "Trái"), ("right", "Phải"), ("middle", "Giữa"))
+FAIL_CHOICES = (("later", "Chạy tiếp, tự thử lại khi rảnh"), ("skip", "Bỏ qua luôn"),
+                ("next_loop", "Sang vòng lặp mới"), ("stop", "Dừng macro"))
 PATHS = (("top", "Nhánh trên"), ("bottom", "Nhánh dưới"))
 
 _X = Field("x", "X", "coord")
@@ -71,13 +73,16 @@ _IMAGE = (
     Field("region", "Chỉ tìm trong vùng", "region", None, hint="Để trống = toàn màn hình game"),
     Field("threshold", "Độ giống tối thiểu", "float", 0.85, 0.5, 1.0),
 )
+_ON_FAIL = Field("on_fail", "Nếu thử lại vẫn hụt", "choice", "later", choices=FAIL_CHOICES)
 _COST = Field("cost", "Chờ đủ tiền (0 = không chờ)", "int", 0, 0, 10**9,
               hint="Cần chọn vùng đọc tiền ở tab Nhận diện")
 
 STEP_TYPES: dict[str, Spec] = {
     "click": Spec("Click chuột", (
         _X, _Y, Field("button", "Nút", "choice", "left", choices=BUTTONS),
-        Field("hold", "Giữ (giây)", "float", 0.05, 0, 60))),
+        Field("hold", "Giữ (giây)", "float", 0.05, 0, 60),
+        Field("image", "Ảnh tại chỗ click", "image", "",
+              hint="Dùng khi đổi sang “Click hình ảnh”. Bước này vẫn click theo toạ độ"))),
     "drag": Spec("Kéo chuột", (
         _X, _Y, Field("x2", "Đến X", "coord"), Field("y2", "Đến Y", "coord"),
         Field("button", "Nút", "choice", "left", choices=BUTTONS),
@@ -94,15 +99,25 @@ STEP_TYPES: dict[str, Spec] = {
     "wait_money": Spec("Chờ tiền", (
         Field("value", "Đủ số tiền", "int", 500, 0, 10**9),) + _wait_fields(300)),
     "wait_image": Spec("Chờ hình ảnh", _IMAGE + _wait_fields(60)),
-    "click_image": Spec("Click hình ảnh", _IMAGE + _wait_fields(60)),
+    "click_image": Spec("Click hình ảnh", _IMAGE + _wait_fields(60) + (
+        Field("verify", "Click lại nếu hình chưa biến mất", "bool", True,
+              hint="Tắt với nút vẫn nằm yên sau khi bấm, ví dụ thẻ chọn chế độ chơi"),)),
+    "camera": Spec("Chuẩn hoá camera", (
+        Field("zoom", "Giữ phím O để thu nhỏ hết cỡ (giây)", "float", 2.0, 0, 20),
+        Field("pitch", "Góc nhìn", "choice", "down", choices=(
+            ("down", "Từ trên xuống"), ("up", "Từ trên xuống (camera đảo trục)"), ("none", "Giữ nguyên"))),
+        Field("zoom_in", "Sau đó phóng to lại (nấc lăn chuột)", "int", 0, 0, 50),
+        Field("on_fail", "Nếu không khớp góc nhìn chuẩn", "choice", "continue", choices=TIMEOUT_CHOICES))),
     "place": Spec("Đặt trụ", (
         Field("tower", "Tên trụ", "tower", "Trụ 1"), Field("key", "Phím ô trụ", "key", "1"),
         _X, _Y, _COST,
-        Field("verify", "Kiểm tra đã đặt được, thử lại nếu hụt", "bool", True))),
+        Field("verify", "Kiểm chứng đã đặt được, thử lại nếu hụt", "bool", True), _ON_FAIL)),
     "upgrade": Spec("Nâng cấp trụ", (
         Field("tower", "Tên trụ", "tower", "Trụ 1"),
         Field("path", "Nhánh", "choice", "top", choices=PATHS),
-        Field("times", "Số lần", "int", 1, 1, 20), _COST)),
+        Field("times", "Số lần", "int", 1, 1, 20), _COST,
+        Field("verify", "Kiểm chứng đã nâng được, thử lại nếu hụt", "bool", True,
+              hint="Dựa vào số tiền bị trừ, cần chọn vùng đọc tiền ở tab Nhận diện"), _ON_FAIL)),
     "ability": Spec("Dùng kỹ năng trụ", (Field("tower", "Tên trụ", "tower", "Trụ 1"),)),
     "sell": Spec("Bán trụ", (Field("tower", "Tên trụ", "tower", "Trụ 1"),)),
     "task": Spec("Bật/tắt tác vụ nền", (
@@ -283,6 +298,8 @@ def clean_macro(raw: Any) -> dict:
         "detect": {
             "wave_region": clean_region(detect.get("wave_region")),
             "money_region": clean_region(detect.get("money_region")),
+            **{k: clean_value(Field("", "", "image"), detect.get(k) or "")
+               for k in ("panel_image", "camera_ref")},
             "deselect": clean_value(Field("", "", "points"), [deselect])[0] if deselect else None},
         "rebuild": {f.name: clean_value(f, rebuild.get(f.name, f.default)) for f in REBUILD_FIELDS},
         "tasks": items("tasks", "Tác vụ", clean_task),
@@ -363,6 +380,8 @@ def describe(s: dict) -> str:
     if k in ("wait_image", "click_image", "image"):
         return "có ảnh mẫu" if s["image"] else "CHƯA CÓ ẢNH"
     cost = f", khi đủ {s['cost']:,}" if s.get("cost") else ""
+    if k == "camera":
+        return f"thu nhỏ {s['zoom']:g}s, {'giữ góc' if s['pitch'] == 'none' else 'nhìn từ trên xuống'}"
     if k == "place":
         return f"{s['tower']}: phím {s['key'].upper()} tại ({s['x']}, {s['y']}){cost}"
     if k == "upgrade":
@@ -379,6 +398,17 @@ def describe(s: dict) -> str:
 
 def tower_names(steps: list[dict]) -> list[str]:
     return list(dict.fromkeys(s["tower"] for s in steps if s["type"] == "place"))
+
+
+def to_image_clicks(steps: list[dict], rows) -> tuple[list[dict], int]:
+    """Đổi click theo toạ độ (có ảnh chụp lúc ghi) thành click theo hình ảnh."""
+    out, found, rows = [], 0, set(rows)
+    for i, s in enumerate(steps):
+        if i in rows and s["type"] == "click" and s["button"] == "left" and s["image"]:
+            s = new_step("click_image", image=s["image"], delay=s["delay"], note=s["note"], enabled=s["enabled"])
+            found += 1
+        out.append(s)
+    return out, found
 
 
 def smart_convert(steps: list[dict], up_keys=("e", "r"), radius=25) -> tuple[list[dict], int]:

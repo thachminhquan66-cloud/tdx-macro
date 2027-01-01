@@ -108,6 +108,18 @@ def test_mouse(window):
     assert sum(wheel) == -240
 
 
+def test_nudge_is_relative(window):
+    assert window.activate()
+    window.move(300, 200)
+    time.sleep(0.1)
+    before, after = w.POINT(), w.POINT()
+    user32.GetCursorPos(ctypes.byref(before))
+    window.nudge(0, 40)
+    time.sleep(0.2)
+    user32.GetCursorPos(ctypes.byref(after))
+    assert after.x == before.x and after.y > before.y
+
+
 def test_keyboard(window):
     assert window.activate()
     got = settle(lambda: [window.key(k, d) for k in ("1", "e", "left") for d in (True, False)])

@@ -86,3 +86,11 @@ def test_library_and_settings(tmp_path):
     s["author"] = "Quân"
     s.save()
     assert storage.Settings(f)["author"] == "Quân"
+
+
+def test_recorded_snapshot_becomes_image_click():
+    ev = [(1.0, "mouse", 5, 5, "left", True), (1.1, "mouse", 5, 5, "left", False), (2.0, "key", "e", True),
+          (2.1, "key", "e", False)]
+    steps = build_steps(ev, {1.0: "AAAA"})
+    out, found = model.to_image_clicks(steps, range(2))
+    assert found == 1 and out[0]["type"] == "click_image" and out[0]["image"] == "AAAA" and out[1] == steps[1]

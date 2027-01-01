@@ -4,6 +4,7 @@ import numpy as np
 
 MONEY = [40, 20, 160, 40]
 WAVE = [600, 20, 200, 40]
+PANEL = [1000, 300, 100, 40]
 SIZE = 22
 
 
@@ -31,7 +32,10 @@ class FakeGame:
         self.pos, self.slot, self.selected = (0, 0), None, None
         self.towers, self.log, self.launched = {}, [], []
         self.wave_seconds, self.button, self.last = 10, None, 0.0
-        self.drop_places = 0
+        self.drop_places = self.drop_upgrades = 0
+        self.ping, self.queue = 0.0, []      # máy chủ xử lý lệnh trễ bao lâu
+        self.pitch, self.offset = 0, (0, 0)  # 0 = nhìn thẳng từ trên xuống
+        self.sticky = 0                      # số lần click nút bị nuốt mất
         rng = np.random.default_rng(1)
         self.ground = cv2.GaussianBlur(rng.integers(60, 120, (720, 1280, 3), np.uint8), (9, 9), 0)
 
@@ -39,6 +43,25 @@ class FakeGame:
         now = self.clock.now()
         self.money += (now - self.last) * self.income
         self.last = now
+        while self.queue and self.queue[0][0] <= now:
+            self.queue.pop(0)[1]()
+
+    def _server(self, action):
+        self.queue.append((self.clock.now() + self.ping, action))
+
+    def _place(self, pos):
+        if self.drop_places:
+            self.drop_places -= 1
+        elif self.money >= 300 and pos not in self.towers:
+            self.money -= 300
+            self.towers[pos] = []
+
+    def _upgrade(self, pos, name):
+        if self.drop_upgrades:
+            self.drop_upgrades -= 1
+        elif pos in self.towers and self.money >= 200:
+            self.money -= 200
+            self.towers[pos].append(name)
 
     def find(self):
         return self.open
@@ -53,9 +76,13 @@ class FakeGame:
 
     def capture(self):
         self._sync()
-        img = self.ground.copy()
+        img = np.roll(self.ground, (self.pitch, self.offset[0]), (0, 1))
         for (x, y), t in self.towers.items():
             cv2.circle(img, (x, y), SIZE, (40, 60 + 30 * len(t), 220), -1)
+        if self.selected in self.towers:
+            x, y, w, h = PANEL
+            img[y:y + h, x:x + w] = (70, 40, 40)
+            cv2.putText(img, "SELL", (x + 10, y + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
         for region, text in ((MONEY, f"{int(self.money):,}"),
                              (WAVE, f"Wave {int(self.clock.now() // self.wave_seconds) + 1}/40")):
             x, y, w, h = region
@@ -81,14 +108,13 @@ class FakeGame:
         self._sync()
         x, y = self.pos
         if self.button and abs(x - self.button[0]) < 60 and abs(y - self.button[1]) < 20:
-            self.button = None
+            if self.sticky:
+                self.sticky -= 1
+            else:
+                self.button = None
             return
         if self.slot:
-            if self.drop_places:
-                self.drop_places -= 1
-            elif self.money >= 300:
-                self.money -= 300
-                self.towers[self.pos] = []
+            self._server(lambda pos=self.pos: self._place(pos))
             self.slot = None
             return
         self.selected = next((p for p in self.towers if abs(p[0] - x) < SIZE and abs(p[1] - y) < SIZE), None)
@@ -102,11 +128,13 @@ class FakeGame:
             self.slot = name
         elif name == "q":
             self.slot = None
-        elif name in "er" and self.selected in self.towers and self.money >= 200:
-            self.money -= 200
-            self.towers[self.selected].append(name)
+        elif name in "er" and self.selected:
+            self._server(lambda pos=self.selected: self._upgrade(pos, name))
         elif name == "backspace":
             self.towers.pop(self.selected, None)
+
+    def nudge(self, dx, dy):
+        self.pitch = min(max(self.pitch - dy, 0), 300)
 
     def scroll(self, n):
         self.log.append(("scroll", n))

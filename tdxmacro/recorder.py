@@ -5,15 +5,17 @@ import math
 import threading
 import time
 
+from . import vision
+from .backend import frame
 from .model import KEYS, new_step
 
 DRAG_DISTANCE = 8
 
 
-def build_steps(events: list[tuple]) -> list[dict]:
+def build_steps(events: list[tuple], snaps: dict | None = None) -> list[dict]:
     """Ghép cặp nhấn/nhả thành bước.
 
-    Sự kiện: (t, "key", tên, nhấn?) | (t, "mouse", x, y, nút, nhấn?) | (t, "scroll", x, y, nấc)
+    snaps: ảnh quanh chỗ click theo thời điểm nhấn. Sự kiện: (t, "key", tên, nhấn?) | (t, "mouse", x, y, nút, nhấn?) | (t, "scroll", x, y, nấc)
     """
     steps, prev_end = [], events[0][0] if events else 0
     held: dict = {}    # phím đang đè được ghi dạng key_down
@@ -55,7 +57,8 @@ def build_steps(events: list[tuple]) -> list[dict]:
             if math.hypot(x2 - x, y2 - y) > DRAG_DISTANCE:
                 emit("drag", t, end[0], x=x, y=y, x2=x2, y2=y2, button=button, hold=hold)
             else:
-                emit("click", t, end[0], x=x, y=y, button=button, hold=hold)
+                emit("click", t, end[0], x=x, y=y, button=button, hold=hold,
+                     image=(snaps or {}).get(t, ""))
         elif what == "key":
             name, down = e[2], e[3]
             if down and name not in held:
@@ -82,6 +85,7 @@ class InputListener:
         self.backend, self.on_hotkey = backend, on_hotkey
         self.recording = False
         self.events: list[tuple] = []
+        self._snaps: dict = {}
         self._lock = threading.Lock()
         self._down: set = set()
         self._keyboard = self._mouse = None
@@ -101,7 +105,7 @@ class InputListener:
     def begin(self):
         from pynput import mouse
         with self._lock:
-            self.events, self._down = [], set()
+            self.events, self._down, self._snaps = [], set(), {}
         self.recording = True
         self._mouse = mouse.Listener(on_click=self._click, on_scroll=self._scroll)
         self._mouse.daemon = True
@@ -113,7 +117,8 @@ class InputListener:
             self._mouse.stop()
             self._mouse = None
         with self._lock:
-            return build_steps(self.events)
+            snaps = {t: vision.encode_photo(img, 90) for t, img in self._snaps.items() if not vision.is_flat(img)}
+            return build_steps(self.events, snaps)
 
     @staticmethod
     def _name(key):
@@ -125,8 +130,10 @@ class InputListener:
         return VK_NAMES.get(vk)
 
     def _add(self, *event):
+        now = time.perf_counter()
         with self._lock:
-            self.events.append((time.perf_counter(), *event))
+            self.events.append((now, *event))
+        return now
 
     def _key(self, key, down):
         name = self._name(key)
@@ -165,7 +172,12 @@ class InputListener:
             point = self._point(x, y) or self._last
         else:
             return
-        self._add("mouse", *point, button.name, pressed)
+        at = self._add("mouse", *point, button.name, pressed)
+        if pressed and button.name == "left":
+            img = frame(self.backend)
+            if img is not None:
+                x, y = point
+                self._snaps[at] = img[max(0, y - 20):y + 20, max(0, x - 48):x + 48].copy()
 
     def _scroll(self, x, y, dx, dy):
         point = self._point(x, y) if self.recording else None

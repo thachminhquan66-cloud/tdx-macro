@@ -279,6 +279,10 @@ class Win32Backend:
         self._move_absolute(ox + cx, oy + cy)
         user32.SetCursorPos(ox + cx, oy + cy)
 
+    def nudge(self, dx, dy):
+        """Di chuyển tương đối, dùng khi game khoá con trỏ để xoay camera."""
+        self._send_mouse(0x0001, dx, dy)
+
     def mouse(self, button: str, down: bool):
         if self.background:
             msg_down, msg_up, flag = _MOUSE_MSGS[button]

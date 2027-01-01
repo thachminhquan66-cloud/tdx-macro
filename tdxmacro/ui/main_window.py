@@ -62,6 +62,7 @@ class MainWindow(QMainWindow):
         self.library = library or storage.Library()
         self.path: Path | None = None
         self.macro: dict | None = None
+        self._then = None
         self.undo_stack: list[str] = []
         self.redo_stack: list[str] = []
         self.player: Player | None = None
@@ -166,6 +167,7 @@ class MainWindow(QMainWindow):
         more.addAction("Chạy thử từ bước đang chọn", lambda: self.run_macro(from_selected=True))
         more.addSeparator()
         more.addAction("Gộp thao tác ghi thành Đặt trụ / Nâng cấp", self.smart_convert)
+        more.addAction("Đổi click đã chọn thành Click hình ảnh", self.convert_clicks)
         more.addSeparator()
         more.addAction("Hoàn tác (Ctrl+Z)", self.undo)
         more.addAction("Làm lại (Ctrl+Y)", self.redo)
@@ -235,19 +237,34 @@ class MainWindow(QMainWindow):
         grid.setVerticalSpacing(10)
         self.detect_labels = {}
         rows = (("wave_region", "Vùng số wave"), ("money_region", "Vùng số tiền"),
-                ("deselect", "Điểm trống để bỏ chọn trụ"))
+                ("deselect", "Điểm trống để bỏ chọn trụ"),
+                ("panel_image", "Ảnh nhận ra bảng trụ"))
         for r, (key, label) in enumerate(rows):
             value = QLabel()
             self.detect_labels[key] = value
             grid.addWidget(QLabel(label), r, 0)
             grid.addWidget(value, r, 1)
             grid.addWidget(button("Chọn…", lambda k=key: self.pick_detect(k)), r, 2)
-            if key != "deselect":
+            if key.endswith("region"):
                 grid.addWidget(button("Đọc thử", lambda k=key: self.test_ocr(k)), r, 3)
         grid.setColumnStretch(4, 1)
         lay.addLayout(grid)
         lay.addWidget(hint_label("Điểm trống: chỗ đất không có trụ, không có nút. Macro click vào đó để đóng "
                                  "bảng nâng cấp, tránh che mất trụ khi kiểm tra."))
+        lay.addWidget(hint_label("Ảnh bảng trụ: click vào một trụ trong game rồi cắt phần không đổi của bảng "
+                                 "hiện ra, ví dụ nút bán. Macro chỉ bấm nâng cấp khi đã thấy bảng này."))
+        box = QGroupBox("Góc nhìn chuẩn")
+        inner = QVBoxLayout(box)
+        inner.addWidget(hint_label("Vào đầu ván rồi bấm nút dưới: ứng dụng thu nhỏ hết cỡ, ép camera nhìn từ trên "
+                                   "xuống và lưu ảnh làm chuẩn. Làm việc này trước khi ghi vị trí trụ. Mỗi ván sau, "
+                                   "macro lặp lại đúng chuỗi đó, so với ảnh chuẩn và bù phần bản đồ bị lệch."))
+        row = QHBoxLayout()
+        row.addWidget(button("Căn camera và lưu góc chuẩn", self.calibrate_camera))
+        self.camera_label = QLabel()
+        row.addWidget(self.camera_label)
+        row.addStretch()
+        inner.addLayout(row)
+        lay.addWidget(box)
         lay.addStretch()
         return page
 
@@ -374,8 +391,6 @@ class MainWindow(QMainWindow):
         self.info_form = self.rebuild_form = None
         if not m:
             self.description.clear()
-            for label in self.detect_labels.values():
-                label.setText("Chưa chọn")
             return
         fields = [model.Field(k, label, "str", "") for k, label in (
             ("name", "Tên"), ("map", "Map"), ("difficulty", "Độ khó"), ("author", "Tác giả"))]
@@ -389,8 +404,9 @@ class MainWindow(QMainWindow):
         self.rebuild_box.layout().addWidget(self.rebuild_form)
         for key, label in self.detect_labels.items():
             v = m["detect"][key]
-            label.setText("Chưa chọn" if not v else f"({v[0]}, {v[1]})"
+            label.setText("Chưa chọn" if not v else "Đã có ảnh" if key == "panel_image" else f"({v[0]}, {v[1]})"
                           + (f" cỡ {v[2]}×{v[3]}" if len(v) == 4 else ""))
+        self.camera_label.setText("Đã lưu góc chuẩn" if m["detect"]["camera_ref"] else "Chưa lưu góc chuẩn")
 
     def _update_enabled(self):
         busy, has = self.busy, self.macro is not None
@@ -634,6 +650,14 @@ class MainWindow(QMainWindow):
         self.change_steps(lambda s: s.__setitem__(slice(None), steps), [])
         self.log(f"Đã gộp thành {found} bước Đặt trụ / Nâng cấp. Ctrl+Z để hoàn tác.")
 
+    def convert_clicks(self):
+        steps, found = model.to_image_clicks(self.macro[self.section_key], self.selected())
+        if not found:
+            self.log("Hãy chọn các bước Click chuột trái được ghi bằng F9 (bước thêm tay không có ảnh kèm theo).")
+            return
+        self.change_steps(lambda s: s.__setitem__(slice(None), steps), self.selected())
+        self.log(f"Đã đổi {found} bước thành Click hình ảnh. Nhấp đúp để xem hoặc cắt lại ảnh mẫu.")
+
     # ================================================================ tác vụ nền, nhận diện, thông tin
     def refresh_tasks(self):
         self.tasks.blockSignals(True)
@@ -674,9 +698,10 @@ class MainWindow(QMainWindow):
         self.change(lambda m: m.__setitem__("rebuild", values))
 
     def pick_detect(self, key):
-        picker = self.pick("point" if key == "deselect" else "region")
+        mode = {"deselect": "point", "panel_image": "image"}.get(key, "region")
+        picker = self.pick(mode)
         if picker:
-            value = picker.points()[0] if key == "deselect" else picker.region()
+            value = {"point": lambda: picker.points()[0], "image": picker.image, "region": picker.region}[mode]()
             self.change(lambda m: m["detect"].__setitem__(key, value))
             self._refresh_all()
 
@@ -761,8 +786,14 @@ class MainWindow(QMainWindow):
             return
         rows = self.selected()
         at = rows[-1] + 1 if rows else self.table.rowCount()
-        self.change_steps(lambda s: s.__setitem__(slice(at, at), steps), list(range(at, at + len(steps))))
-        self.log(f"Đã ghi {len(steps)} bước. Nếu có đặt trụ, vào Khác → Gộp thao tác để bật kiểm tra và xây lại trụ.")
+        added = list(range(at, at + len(steps)))
+        self.change_steps(lambda s: s.__setitem__(slice(at, at), steps), added)
+        self.log(f"Đã ghi {len(steps)} bước.")
+        if self.section_key == "intro":  # ở sảnh mọi click đều là bấm nút
+            self.convert_clicks()
+        else:
+            self.log("Có đặt trụ: Khác → Gộp thao tác để bật kiểm chứng và xây lại. "
+                     "Có bấm nút: chọn các bước đó rồi Khác → Đổi click thành Click hình ảnh.")
         if any(s["type"] == "drag" and s["button"] == "right" for s in steps):
             self.log("Có thao tác xoay camera bằng chuột phải, phát lại thường bị lệch. "
                      "Nên xoay bằng phím mũi tên trái/phải.")
@@ -792,29 +823,64 @@ class MainWindow(QMainWindow):
             start = (self.selected() or [0])[0]
         options = Options(1 if from_selected else self.loops.value(), self.speed.value(), self.extra.value(),
                           self.intro.isChecked() and not from_selected, start)
-        game = backend.create(self.settings["window_title"], self.background.isChecked())
-        self.player = Player(copy.deepcopy(self.macro), game, dict(self.settings), options, self.bridge.player.emit)
-        self._run_state = {"loop": 1, "step": "", "wave": None, "money": None}
+        self._start(copy.deepcopy(self.macro), options, self.background.isChecked())
+
+    def _start(self, macro, options, background, then=None):
+        """then: hàm gọi khi chạy xong không lỗi."""
+        game = backend.create(self.settings["window_title"], background)
+        self.player = Player(macro, game, dict(self.settings), options, self.bridge.player.emit)
+        self._then = then
+        self._run_state = {"loop": 1, "step": "", "wave": None, "money": None, "latency": None}
         self.log("Bắt đầu chạy.")
         self.status.setText("Đang chạy")
         self._update_enabled()
         self.player.start()
+
+    def calibrate_camera(self):
+        if not self.game.available:
+            self.warn("Chỉ căn được camera trên Windows.")
+            return
+        macro = copy.deepcopy(self.macro)
+        step = next((s for s in macro["steps"] if s["type"] == "camera"), model.new_step("camera"))
+        macro.update(steps=[{**step, "enabled": True, "delay": 0}], intro=[], tasks=[])
+        macro["detect"]["camera_ref"] = ""
+        self._start(macro, Options(), False, self._save_camera)
+
+    def _save_camera(self):
+        try:
+            picture = vision.encode_photo(self.capture(), 80)
+        except Exception as e:
+            self.warn(f"Không lưu được góc chuẩn: {e}")
+            return
+
+        def edit(m):
+            m["detect"]["camera_ref"] = picture
+            if not any(s["type"] == "camera" for s in m["steps"]):
+                m["steps"].insert(0, model.new_step("camera", delay=1))
+        self.change(edit)
+        self._refresh_all()
+        self.log("Đã lưu góc chuẩn. Macro có bước Chuẩn hoá camera; nếu đầu ván còn màn hình tải, hãy đặt bước "
+                 "đó sau một bước chờ.")
+        self.activateWindow()
 
     def _on_player(self, kind, value):
         if kind == "log":
             self.log(value)
             return
         if kind == "finished":
-            self.player = None
+            stopped = self.player._stop_event.is_set()
+            then, self._then, self.player = self._then, None, None
             self.status.setText(f"Đã dừng: {value}" if value else "Sẵn sàng")
             self._update_enabled()
+            if then and not value and not stopped:
+                then()
             return
         if kind == "step":
             section, index = value
-            if self.section_key == section:
+            if not self._then and self.section_key == section:
                 self.table.clearSelection()
                 self.table.selectRow(index)
-            step = self.macro[section][index]
+            step = self.player.macro[section][index]
             value = f"{'vào trận ' if section == 'intro' else ''}bước {index + 1}: {model.STEP_TYPES[step['type']].label}"
         self._run_state[kind] = value
         if self.player and self.player._stop_event.is_set():
@@ -825,6 +891,8 @@ class MainWindow(QMainWindow):
             text += f"  |  wave {s['wave']}"
         if s["money"] is not None:
             text += f"  |  tiền {s['money']:,}"
+        if s["latency"]:
+            text += f"  |  phản hồi {s['latency']:.1f}s"
         self.status.setText(text)
 
     # ================================================================ cập nhật

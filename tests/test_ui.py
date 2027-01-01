@@ -76,6 +76,30 @@ def test_run_updates_ui(win, monkeypatch):
     assert [e[1] for e in game.log if e[0] == "kdown"] == list("abcd")
 
 
+def test_calibrate_saves_reference_and_adds_step(win, monkeypatch):
+    from tdxmacro import backend, vision
+    game = FakeGame(FakeClock())
+    game.pitch = 200
+    monkeypatch.setattr(backend, "create", lambda *a: game)
+    monkeypatch.setattr("tdxmacro.ui.main_window.time.sleep", lambda s: None)
+    win.game = game
+    win.calibrate_camera()
+    win.player.join(20)
+    for _ in range(50):
+        app.processEvents()
+    assert win.player is None and game.pitch == 0
+    assert [s["type"] for s in win.macro["steps"]] == ["camera"] + ["key"] * 4
+    reference = vision.decode_image(win.macro["detect"]["camera_ref"])
+    assert vision.view_shift(reference, backend.frame(game))[0] > 0.9
+
+
+def test_convert_recorded_clicks(win):
+    win.change(lambda m: m.update(steps=[new_step("click", image="AAAA"), new_step("click")]))
+    win.refresh_steps([0, 1])
+    win.convert_clicks()
+    assert [s["type"] for s in win.macro["steps"]] == ["click_image", "click"]
+
+
 def test_broken_file_does_not_crash(win):
     (win.library.folder / "AAA.json").write_text("{")
     win.reload_library()

@@ -94,17 +94,107 @@ def is_flat(img: np.ndarray) -> bool:
     return img.size == 0 or float(img.std()) < 4
 
 
-def find(img: np.ndarray, template: np.ndarray, region=None, threshold=0.85):
-    """Tâm (x, y) của chỗ giống mẫu nhất, hoặc None."""
-    area = crop(img, region)
-    th, tw = template.shape[:2]
-    if is_flat(template) or area.shape[0] < th or area.shape[1] < tw:
-        return None
+def _match(area, template):
+    """(điểm giống, x góc trái, y góc trên) của chỗ giống nhất; điểm -1 nếu mẫu lớn hơn vùng tìm."""
+    if area.shape[0] < template.shape[0] or area.shape[1] < template.shape[1]:
+        return -1.0, 0, 0
     _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(area, template, cv2.TM_CCOEFF_NORMED))
-    if score < threshold:
+    return score, loc[0], loc[1]
+
+
+def _resize(img, scale):
+    return cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+
+
+SCALES = (0.75, 0.8, 0.85, 0.9, 0.95, 1.05, 1.1, 1.17, 1.25, 1.33)
+LOOSE = 0.25  # dò thô bị mờ nên chấp nhận điểm thấp hơn ngưỡng chừng này
+
+
+class _Coarse:
+    """Dò thô trên ảnh xám thu nhỏ một nửa: nhanh hơn dò ảnh màu đủ cỡ khoảng chục lần."""
+
+    def __init__(self, area, template):
+        self.area, self.template = area, cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+        self.shrink = 0.5 if min(template.shape[:2]) >= 20 else 1.0
+        gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)
+        self.small = _resize(gray, self.shrink) if self.shrink < 1 else gray
+
+    def spots(self, scale=1.0, count=1):
+        """Các chỗ giống nhất: [(điểm, x, y theo ảnh gốc)]."""
+        template = _resize(self.template, scale * self.shrink)
+        h, w = template.shape
+        if self.small.shape[0] < h or self.small.shape[1] < w:
+            return []
+        scores = cv2.matchTemplate(self.small, template, cv2.TM_CCOEFF_NORMED)
+        out = []
+        for _ in range(count):
+            _, score, _, (x, y) = cv2.minMaxLoc(scores)
+            out.append((score, int(x / self.shrink), int(y / self.shrink)))
+            scores[max(0, y - h // 2):y + h // 2 + 1, max(0, x - w // 2):x + w // 2 + 1] = -1
+        return out
+
+    def refine(self, template, x, y):
+        """Kiểm lại quanh (x, y) bằng ảnh màu đủ nét."""
+        h, w = template.shape[:2]
+        left, top = max(0, x - 8), max(0, y - 8)
+        score, px, py = _match(self.area[top:y + h + 8, left:x + w + 8], template)
+        return score, left + px, top + py
+
+
+def find(img: np.ndarray, template: np.ndarray, region=None, threshold=0.85):
+    """Tâm (x, y) của chỗ giống mẫu nhất ở đúng cỡ mẫu, hoặc None."""
+    area = crop(img, region)
+    if is_flat(template) or area.size == 0:
+        return None
+    coarse, best = _Coarse(area, template), (-1.0, 0, 0)
+    for score, x, y in coarse.spots(count=3):
+        if score >= threshold - LOOSE:
+            best = max(best, coarse.refine(template, x, y))
+    if best[0] < threshold:
         return None
     ox, oy = (region[0], region[1]) if region else (0, 0)
-    return ox + loc[0] + tw // 2, oy + loc[1] + th // 2
+    return ox + best[1] + template.shape[1] // 2, oy + best[2] + template.shape[0] // 2
+
+
+def find_scale(img: np.ndarray, template: np.ndarray, region=None, threshold=0.85) -> np.ndarray | None:
+    """Mẫu đã co giãn cho khớp với ảnh, khi máy có tỉ lệ UI khác người tạo macro.
+
+    Phải dò nhiều cỡ nên chậm hơn find(), chỉ gọi thưa.
+    """
+    area = crop(img, region)
+    if is_flat(template) or area.size == 0:
+        return None
+    coarse = _Coarse(area, template)
+    found = [(*spot, scale) for scale in SCALES for spot in coarse.spots(scale)]
+    score, x, y, scale = max(found, default=(-1.0, 0, 0, 1))
+    if score < threshold - LOOSE:
+        return None
+    best = (-1.0, None)
+    for s in (scale - 0.05, scale - 0.025, scale, scale + 0.025, scale + 0.05):
+        scaled = _resize(template, s)
+        score = coarse.refine(scaled, x, y)[0]
+        if score > best[0]:
+            best = (score, scaled)
+    return best[1] if best[0] >= threshold else None
+
+
+def encode_photo(img: np.ndarray, quality=85) -> str:
+    """Ảnh JPEG nhỏ gọn, dùng cho ảnh chụp lúc ghi và góc nhìn chuẩn."""
+    return base64.b64encode(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])[1].tobytes()).decode()
+
+
+def view_shift(reference: np.ndarray, img: np.ndarray) -> tuple[float, int, int]:
+    """So góc nhìn hiện tại với góc chuẩn: (độ giống, lệch x, lệch y).
+
+    Lấy phần giữa ảnh chuẩn (ít UI) đi tìm trong ảnh hiện tại, nên đo được cả phần bản đồ bị
+    dịch đi do nhân vật đứng khác chỗ.
+    """
+    if reference.shape[:2] != img.shape[:2]:
+        reference = cv2.resize(reference, (img.shape[1], img.shape[0]))
+    a, b = (cv2.GaussianBlur(cv2.cvtColor(i, cv2.COLOR_BGR2GRAY), (5, 5), 0) for i in (reference, img))
+    h, w = a.shape
+    score, x, y = _match(b, a[h // 5:h * 4 // 5, w // 5:w * 4 // 5])
+    return score, x - w // 5, y - h // 5
 
 
 def patch(img: np.ndarray, x: int, y: int, size: int) -> np.ndarray:

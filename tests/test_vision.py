@@ -33,3 +33,30 @@ def test_find():
     assert v.find(img, np.zeros((10, 10, 3), np.uint8)) is None
     assert v.decode_image("") is None and v.decode_image("AAAA") is None
     assert v.patch(img, 2, 299, 36).shape == (36, 36, 3)
+
+
+@pytest.mark.parametrize("scale", [0.8, 0.92, 1.0, 1.12, 1.25])
+def test_find_other_ui_scales(scale):
+    rng = np.random.default_rng(3)
+    img = cv2.GaussianBlur(rng.integers(0, 255, (720, 1280, 3), np.uint8), (7, 7), 0)
+    button = np.full((40, 120, 3), (40, 180, 40), np.uint8)
+    cv2.putText(button, "Play", (22, 29), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2, cv2.LINE_AA)
+    assert v.find(img, button) is None and v.find_scale(img, button) is None
+    other = cv2.resize(button, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    h, w = other.shape[:2]
+    img[400:400 + h, 700:700 + w] = other
+    x, y = v.find(img, v.find_scale(img, button))
+    assert abs(x - (700 + w / 2)) <= 3 and abs(y - (400 + h / 2)) <= 3
+
+
+def test_small_text_button_at_every_pixel_offset():
+    """Dò thô ở nửa độ phân giải không được bỏ sót nút nằm ở toạ độ lẻ."""
+    rng = np.random.default_rng(5)
+    ground = cv2.GaussianBlur(rng.integers(0, 255, (300, 500, 3), np.uint8), (9, 9), 0)
+    button = np.full((22, 70, 3), (60, 60, 60), np.uint8)
+    cv2.putText(button, "Skip", (14, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+    for dx in range(4):
+        for dy in range(4):
+            img = ground.copy()
+            img[100 + dy:122 + dy, 200 + dx:270 + dx] = button
+            assert v.find(img, button) == (235 + dx, 111 + dy)

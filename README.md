@@ -18,12 +18,27 @@ Windows SmartScreen có thể cảnh báo vì file chưa có chữ ký số. Fil
 
 1. Mở TDX ở chế độ cửa sổ. Ứng dụng tự đưa vùng game về 1280×720 ở góc trên trái.
 2. Bấm **Tạo mới**, nhập map và độ khó.
-3. Nhấn **F9**, chơi như bình thường, nhấn **F9** lần nữa để dừng ghi.
-4. Chọn **Khác → Gộp thao tác ghi thành Đặt trụ / Nâng cấp**.
-5. Vào tab **Nhận diện**, khoanh vùng số wave, số tiền và chọn một điểm đất trống. Bấm **Đọc thử** để kiểm tra.
-6. Nhấn **F10** để chạy, **F10** lần nữa để dừng ngay.
+3. Vào đầu ván, mở tab **Nhận diện** và bấm **Căn camera và lưu góc chuẩn**.
+4. Nhấn **F9**, chơi như bình thường, nhấn **F9** lần nữa để dừng ghi.
+5. Chọn **Khác → Gộp thao tác ghi thành Đặt trụ / Nâng cấp**.
+6. Vào tab **Nhận diện**, khoanh vùng số wave, số tiền, chọn một điểm đất trống và cắt ảnh nhận ra bảng trụ. Bấm **Đọc thử** để kiểm tra.
+7. Nhấn **F10** để chạy, **F10** lần nữa để dừng ngay.
 
 Để macro không bị lệch khi lag, hãy đặt **Chờ đủ tiền** cho bước Đặt trụ và Nâng cấp, và chèn bước **Chờ wave** thay cho chờ theo giây.
+
+### Macro tự kiểm chứng thế nào
+
+| Thao tác | Cách làm |
+|---|---|
+| Bấm nút, chọn thẻ | **Click hình ảnh** tìm nút theo hình, chịu được UI to nhỏ khác nhau (75–133%). Chờ nút đứng yên mới bấm, bấm lại nếu nút chưa biến mất |
+| Góc nhìn | **Chuẩn hoá camera** thu nhỏ hết cỡ và kéo góc nhìn tới giới hạn của game, so với ảnh chuẩn, bù phần bản đồ bị lệch vào vị trí trụ |
+| Đặt trụ | Tiền bị trừ; nếu không thấy thì xem đất có đổi hình và có mở được bảng trụ không |
+| Nâng cấp | Thấy bảng trụ mới bấm phím, rồi chờ tiền bị trừ. Chưa chọn vùng đọc tiền thì không kiểm chứng được |
+| Vẫn hụt | Thử lại tại chỗ, sau đó theo lựa chọn **Nếu thử lại vẫn hụt** của bước. Mặc định là chạy tiếp và tự làm bù khi rảnh; các cấp nâng sau của trụ đó xếp hàng đúng thứ tự |
+
+Thời gian chờ xác nhận tự giãn theo độ trễ đo được, hiện ở dòng trạng thái ("phản hồi 0.4s").
+
+Chuẩn hoá camera không xoay ngang bản đồ. Nếu hướng nhìn đầu ván khác nhau thì bước này báo không khớp, khi đó chọn **Sang vòng lặp mới** hoặc **Dừng macro**.
 
 ### Chạy liên tục nhiều ván
 
@@ -33,12 +48,12 @@ Windows SmartScreen có thể cảnh báo vì file chưa có chữ ký số. Fil
 
 ### Tự vào lại khi mất kết nối
 
-Bật trong **Cài đặt**. Sau khi vào lại, nhân vật đứng ở sảnh, nên cần ghi các thao tác từ sảnh vào trận ở phần **Vào trận** (ô chọn phía trên bảng thao tác).
+Bật trong **Cài đặt**. Sau khi vào lại, nhân vật đứng ở sảnh, nên cần ghi các thao tác từ sảnh vào trận ở phần **Vào trận** (ô chọn phía trên bảng thao tác). Các click ghi ở phần này tự đổi thành Click hình ảnh.
 
 ### Mẹo
 
-- Xoay camera bằng phím mũi tên trái/phải. Xoay bằng chuột phải phát lại thường bị lệch.
-- Đặt camera và mức zoom giống nhau trước mỗi lần ghi và chạy.
+- Đừng xoay camera trong lúc ghi, hãy để bước Chuẩn hoá camera lo.
+- Với nút vẫn nằm yên sau khi bấm (thẻ chọn chế độ), tắt **Click lại nếu hình chưa biến mất**.
 - Nếu đổi phím tắt trong TDX, sửa lại trong **Cài đặt**. Mặc định: E/R nâng cấp, G kỹ năng, Q huỷ, Backspace bán.
 
 ### Chạy ngầm

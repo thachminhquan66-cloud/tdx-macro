@@ -1,6 +1,6 @@
 import pytest
 
-from fake_game import MONEY, WAVE, FakeClock, FakeGame
+from fake_game import MONEY, PANEL, WAVE, FakeClock, FakeGame
 from tdxmacro import model, storage, vision
 from tdxmacro.backend import frame
 from tdxmacro.model import new_step, new_task
@@ -12,9 +12,10 @@ def env(tmp_path):
     clock = FakeClock()
     settings = storage.Settings(tmp_path / "s.json")
 
-    def play(game, steps, tasks=(), intro=(), **opt):
+    def play(game, steps, tasks=(), intro=(), detect=None, **opt):
         macro = model.new_macro()
-        macro["detect"] = {"wave_region": WAVE, "money_region": MONEY, "deselect": [1200, 650]}
+        macro["detect"] = {"wave_region": WAVE, "money_region": MONEY, "deselect": [1200, 650],
+                           **(detect or {})}
         macro["steps"], macro["tasks"], macro["intro"] = list(steps), list(tasks), list(intro)
         macro["rebuild"]["enabled"] = True
         logs = []
@@ -143,3 +144,112 @@ def test_launch_uri():
         "roblox://placeId=1&linkCode=99"
     with pytest.raises(ValueError):
         launch_uri("1&x=2")
+
+
+UP = new_step("upgrade", tower="A")
+
+
+def panel_image(clock):
+    game = FakeGame(clock)
+    game.towers[(1, 1)], game.selected = [], (1, 1)
+    return vision.encode_image(vision.crop(frame(game), PANEL))
+
+
+def test_high_ping_does_not_double_place_or_upgrade(env):
+    clock, _, play = env
+    game = FakeGame(clock, money=5000)
+    game.ping = 1.2
+    p = play(game, [PLACE, UP, UP, UP])
+    assert game.towers == {(400, 400): ["e"] * 3} and game.money == 5000 - 900
+    assert 1.0 < p.latency < 1.5
+
+
+def test_lag_longer_than_patience_is_recognised_late(env):
+    clock, _, play = env
+    game = FakeGame(clock, money=5000)
+    game.ping = 2.0  # dài hơn verify_timeout 1.5: lệnh đầu có tác dụng đúng lúc chuẩn bị thử lại
+    play(game, [PLACE, UP, UP, new_step("wait", seconds=5)])
+    assert game.towers == {(400, 400): ["e", "e"]}
+
+
+def test_lost_upgrades_are_retried_in_place(env):
+    clock, _, play = env
+    game = FakeGame(clock, money=5000)
+    game.drop_upgrades = 2
+    play(game, [PLACE, UP, new_step("upgrade", tower="A", path="bottom")])
+    assert game.towers == {(400, 400): ["e", "r"]}
+
+
+def test_income_does_not_hide_spending(env):
+    clock, _, play = env
+    game = FakeGame(clock, money=5000, income=60)
+    play(game, [PLACE, UP, UP])
+    assert game.towers == {(400, 400): ["e", "e"]}
+
+
+def test_failed_tower_is_fixed_later_with_its_upgrades_in_order(env):
+    clock, settings, play = env
+    settings["retries"] = 1
+    game = FakeGame(clock, money=5000)
+    game.drop_places = 3
+    b = new_step("place", tower="B", key="2", x=700, y=300)
+    play(game, [PLACE, UP, new_step("upgrade", tower="A", path="bottom"), b, new_step("wait", seconds=60)])
+    assert game.towers == {(700, 300): [], (400, 400): ["e", "r"]}
+
+
+@pytest.mark.parametrize("on_fail,presses", [("stop", 0), ("next_loop", 0), ("skip", 1)])
+def test_on_fail_choices(env, on_fail, presses):
+    clock, settings, play = env
+    settings["retries"] = 0
+    game = FakeGame(clock)
+    game.drop_places = 99
+    p = play(game, [dict(PLACE, on_fail=on_fail), UP, new_step("key", key="z"), new_step("wait", seconds=30)])
+    assert game.presses("z") == presses and game.presses("1") == 1 and game.presses("e") == 0
+    assert bool(p.error) == (on_fail == "stop")
+
+
+def test_verifies_without_money_region_using_pixels_and_panel(env):
+    clock, _, play = env
+    for panel in ("", panel_image(clock)):
+        game = FakeGame(clock, money=5000)
+        game.drop_places, game.ping = 1, 0.5
+        play(game, [PLACE, UP], detect={"money_region": None, "panel_image": panel})
+        clock.t += 5
+        game._sync()
+        assert game.towers == {(400, 400): ["e"]}
+
+
+def test_no_upgrade_key_until_panel_opens(env):
+    clock, settings, play = env
+    game = FakeGame(clock, money=5000)
+    clock.hooks.append(lambda t: game.presses("z") and game.towers.clear())
+    play(game, [PLACE, new_step("key", key="z"), dict(UP, on_fail="stop")], detect={"panel_image": panel_image(clock)})
+    assert "chưa nâng được" in play.player.error and game.presses("e") == 0
+
+
+def test_button_is_clicked_until_it_disappears(env):
+    clock, _, play = env
+    game = FakeGame(clock)
+    game.button, game.sticky = (640, 500), 2
+    image = vision.encode_image(frame(game)[485:515, 585:695])
+    play(game, [new_step("click_image", image=image)])
+    assert game.button is None and game.log.count(("down", "left", (640, 500))) == 3
+
+
+def test_camera_calibration_and_shifted_map(env):
+    clock, _, play = env
+    reference = vision.encode_photo(frame(FakeGame(clock)))
+    game = FakeGame(clock)
+    game.pitch, game.offset = 200, (30, 0)  # người chơi để camera nghiêng, đứng lệch chỗ
+    play(game, [new_step("camera"), PLACE], detect={"camera_ref": reference})
+    assert game.pitch == 0 and game.presses("o") == 1
+    assert list(game.towers) == [(430, 400)], play.logs
+
+
+def test_wrong_camera_stops_before_placing(env):
+    clock, _, play = env
+    reference = vision.encode_photo(frame(FakeGame(clock)))
+    game = FakeGame(clock)
+    game.pitch = 200
+    p = play(game, [new_step("camera", pitch="up", on_fail="stop"), PLACE], detect={"camera_ref": reference})
+    assert "camera" in p.error and not game.towers
