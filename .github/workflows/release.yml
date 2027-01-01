@@ -10,6 +10,10 @@ on:
       notes:
         description: "Có gì mới (hiện trong hộp thoại cập nhật)"
         required: false
+      publish:
+        description: "Phát hành cho mọi người (bỏ chọn = chỉ build thử)"
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -29,8 +33,8 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -43,7 +47,13 @@ jobs:
           $p = Start-Process dist/TDXMacro.exe -ArgumentList "--selftest" -PassThru
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "selftest qua gio" }
           if ($p.ExitCode -ne 0) { throw "selftest loi: $($p.ExitCode)" }
+      - uses: actions/upload-artifact@v6
+        if: ${{ !inputs.publish }}
+        with:
+          name: TDXMacro
+          path: dist/TDXMacro.exe
       - name: Tạo release
+        if: ${{ inputs.publish }}
         run: |
           $version = $env:VERSION.TrimStart("v")
           $hash = (Get-FileHash dist/TDXMacro.exe -Algorithm SHA256).Hash.ToLower()

@@ -53,7 +53,7 @@ Macro và cài đặt nằm ở `%APPDATA%\TDXMacro`, cập nhật ứng dụng 
 
 ## Phát hành bản mới (dành cho chủ repo)
 
-Vào **Actions → Release → Run workflow**, nhập số phiên bản (ví dụ `1.0.1`). GitHub chạy test, build file exe, chạy thử và tạo release. Repo phải để công khai thì ứng dụng của người khác mới kiểm tra cập nhật được.
+Vào **Actions → Release → Run workflow**, nhập số phiên bản (ví dụ `1.0.1`). GitHub chạy test, build file exe, chạy thử và tạo release. Muốn thử trước thì bỏ chọn **Phát hành**: file exe nằm ở mục Artifacts của lần chạy, chưa ai khác nhận được. Repo phải để công khai thì ứng dụng của người khác mới kiểm tra cập nhật được.
 
 ## Chạy từ mã nguồn
 
