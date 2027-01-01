@@ -234,22 +234,3 @@ def test_button_is_clicked_until_it_disappears(env):
     image = vision.encode_image(frame(game)[485:515, 585:695])
     play(game, [new_step("click_image", image=image)])
     assert game.button is None and game.log.count(("down", "left", (640, 500))) == 3
-
-
-def test_camera_calibration_and_shifted_map(env):
-    clock, _, play = env
-    reference = vision.encode_photo(frame(FakeGame(clock)))
-    game = FakeGame(clock)
-    game.pitch, game.offset = 200, (30, 0)  # người chơi để camera nghiêng, đứng lệch chỗ
-    play(game, [new_step("camera"), PLACE], detect={"camera_ref": reference})
-    assert game.pitch == 0 and game.presses("o") == 1
-    assert list(game.towers) == [(430, 400)], play.logs
-
-
-def test_wrong_camera_stops_before_placing(env):
-    clock, _, play = env
-    reference = vision.encode_photo(frame(FakeGame(clock)))
-    game = FakeGame(clock)
-    game.pitch = 200
-    p = play(game, [new_step("camera", pitch="up", on_fail="stop"), PLACE], detect={"camera_ref": reference})
-    assert "camera" in p.error and not game.towers

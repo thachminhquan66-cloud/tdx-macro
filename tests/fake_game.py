@@ -34,7 +34,6 @@ class FakeGame:
         self.wave_seconds, self.button, self.last = 10, None, 0.0
         self.drop_places = self.drop_upgrades = 0
         self.ping, self.queue = 0.0, []      # máy chủ xử lý lệnh trễ bao lâu
-        self.pitch, self.offset = 0, (0, 0)  # 0 = nhìn thẳng từ trên xuống
         self.sticky = 0                      # số lần click nút bị nuốt mất
         rng = np.random.default_rng(1)
         self.ground = cv2.GaussianBlur(rng.integers(60, 120, (720, 1280, 3), np.uint8), (9, 9), 0)
@@ -45,6 +44,16 @@ class FakeGame:
         self.last = now
         while self.queue and self.queue[0][0] <= now:
             self.queue.pop(0)[1]()
+
+    # FakeCamera ghi đè ba hàm này để mô phỏng bản đồ 3D
+    def background_image(self):
+        return self.ground.copy()
+
+    def to_screen(self, spot):
+        return spot
+
+    def to_world(self, pos):
+        return pos
 
     def _server(self, action):
         self.queue.append((self.clock.now() + self.ping, action))
@@ -76,8 +85,9 @@ class FakeGame:
 
     def capture(self):
         self._sync()
-        img = np.roll(self.ground, (self.pitch, self.offset[0]), (0, 1))
-        for (x, y), t in self.towers.items():
+        img = self.background_image()
+        for spot, t in self.towers.items():
+            x, y = self.to_screen(spot)
             cv2.circle(img, (x, y), SIZE, (40, 60 + 30 * len(t), 220), -1)
         if self.selected in self.towers:
             x, y, w, h = PANEL
@@ -114,10 +124,10 @@ class FakeGame:
                 self.button = None
             return
         if self.slot:
-            self._server(lambda pos=self.pos: self._place(pos))
+            self._server(lambda pos=self.to_world(self.pos): self._place(pos))
             self.slot = None
             return
-        self.selected = next((p for p in self.towers if abs(p[0] - x) < SIZE and abs(p[1] - y) < SIZE), None)
+        self.selected = next((p for p in self.towers if max(abs(a - b) for a, b in zip(self.to_screen(p), (x, y))) < SIZE), None)
 
     def key(self, name, down):
         self.log.append(("kdown" if down else "kup", name))
@@ -134,7 +144,7 @@ class FakeGame:
             self.towers.pop(self.selected, None)
 
     def nudge(self, dx, dy):
-        self.pitch = min(max(self.pitch - dy, 0), 300)
+        pass
 
     def scroll(self, n):
         self.log.append(("scroll", n))
@@ -148,3 +158,87 @@ class FakeGame:
 
     def presses(self, name):
         return self.log.count(("kdown", name))
+
+
+def world_map(seed=1):
+    """Bản đồ nhìn từ trên: ô đất, đường đi, cây, vật trang trí."""
+    rng = np.random.default_rng(seed)
+    img = np.full((1600, 1600, 3), (90, 190, 90), np.uint8)
+    for _ in range(260):
+        x, y = rng.integers(0, 1600, 2)
+        w, h = rng.integers(20, 160, 2)
+        cv2.rectangle(img, (int(x), int(y)), (int(x + w), int(y + h)), [int(c) for c in rng.integers(40, 230, 3)], -1)
+    for _ in range(500):
+        x, y = rng.integers(0, 1600, 2)
+        cv2.circle(img, (int(x), int(y)), int(rng.integers(4, 16)), [int(c) for c in rng.integers(0, 255, 3)], -1)
+    return img
+
+
+class FakeCamera(FakeGame):
+    """Camera kiểu Roblox: quay quanh nhân vật, góc dọc và zoom có giới hạn, chuột phải để xoay."""
+
+    def __init__(self, clock, money=5000, sens=0.36, lag=0.0, fps=60, yaw=0.0, pitch=45.0, dist=30.0,
+                 stand=(800, 800), invert=1, seed=1, load=0.0):
+        super().__init__(clock, money)
+        self.map, self.sens, self.lag, self.fps = world_map(seed), sens, lag, fps
+        self.yaw, self.pitch, self.dist, self.stand, self.invert = yaw, pitch, dist, stand, invert
+        self.load, self.held, self.events, self.shot = load, False, [], (-1, None)
+
+    def _later(self, action):
+        self.events.append((self.clock.now() + self.lag, action))
+
+    def _apply(self):
+        while self.events and self.events[0][0] <= self.clock.now():
+            self.events.pop(0)[1]()
+
+    def nudge(self, dx, dy):
+        def turn():
+            if self.held:
+                self.yaw = (self.yaw + dx * self.sens) % 360
+                self.pitch = min(max(self.pitch + dy * self.sens * self.invert, 40), 80)
+        self._later(turn)
+
+    def mouse(self, button, down):
+        if button == "right":
+            self._later(lambda: setattr(self, "held", down))
+        else:
+            super().mouse(button, down)
+
+    def scroll(self, n):
+        self._later(lambda: setattr(self, "dist", min(max(self.dist * 1.12 ** -n, 10), 100)))
+
+    def matrix(self):
+        """Ma trận đưa toạ độ bản đồ sang màn hình."""
+        yaw, pitch, f = np.radians(self.yaw), np.radians(self.pitch), 900.0
+        scale = self.dist * 9.0
+        c, s, sp, cp = np.cos(yaw), np.sin(yaw), np.sin(pitch), np.cos(pitch)
+        sx, sy = self.stand
+        move = np.array([[1, 0, -sx], [0, 1, -sy], [0, 0, 1.0]])
+        # trục ngang, trục dọc và độ sâu của camera nhìn xuống mặt đất
+        view = np.array([[c, -s, 0], [s * sp, c * sp, 0], [-s * cp, -c * cp, scale]])
+        return np.array([[f, 0, 640], [0, f, 360], [0, 0, 1.0]]) @ view @ move
+
+    @staticmethod
+    def _project(m, pos):
+        v = m @ np.array([pos[0], pos[1], 1.0])
+        return v[0] / v[2], v[1] / v[2]
+
+    def to_screen(self, spot):
+        return tuple(int(round(v)) for v in self._project(self.matrix(), spot))
+
+    def to_world(self, pos):
+        self._apply()
+        return self._project(np.linalg.inv(self.matrix()), pos)
+
+    def background_image(self):
+        self._apply()
+        index = int(self.clock.now() * self.fps)  # FPS thấp: hình chỉ đổi theo từng khung
+        if self.shot[0] != index:
+            if self.clock.now() < self.load:
+                img = np.full((720, 1280, 3), (160, 110, 60), np.uint8)
+            else:
+                img = cv2.warpPerspective(self.map, self.matrix(), (1280, 720), borderValue=(200, 170, 120))
+            for i, text in enumerate(("Base Health 100/100", "Quests", "Deal 500 damage", "Ready?")):
+                cv2.putText(img, text, (900, 150 + 45 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
+            self.shot = (index, img)
+        return self.shot[1].copy()

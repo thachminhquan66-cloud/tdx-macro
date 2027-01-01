@@ -103,11 +103,8 @@ STEP_TYPES: dict[str, Spec] = {
         Field("verify", "Click lại nếu hình chưa biến mất", "bool", True,
               hint="Tắt với nút vẫn nằm yên sau khi bấm, ví dụ thẻ chọn chế độ chơi"),)),
     "camera": Spec("Chuẩn hoá camera", (
-        Field("zoom", "Giữ phím O để thu nhỏ hết cỡ (giây)", "float", 2.0, 0, 20),
-        Field("pitch", "Góc nhìn", "choice", "down", choices=(
-            ("down", "Từ trên xuống"), ("up", "Từ trên xuống (camera đảo trục)"), ("none", "Giữ nguyên"))),
-        Field("zoom_in", "Sau đó phóng to lại (nấc lăn chuột)", "int", 0, 0, 50),
-        Field("on_fail", "Nếu không khớp góc nhìn chuẩn", "choice", "continue", choices=TIMEOUT_CHOICES))),
+        Field("on_fail", "Nếu không về được góc chuẩn", "choice", "stop", choices=TIMEOUT_CHOICES,
+              hint="Cách căn và ảnh chuẩn nằm ở tab Camera"),)),
     "place": Spec("Đặt trụ", (
         Field("tower", "Tên trụ", "tower", "Trụ 1"), Field("key", "Phím ô trụ", "key", "1"),
         _X, _Y, _COST,
@@ -251,6 +248,29 @@ REBUILD_FIELDS = (
 )
 
 
+CAMERA_FIELDS = (
+    Field("pitch", "Góc dọc", "choice", "down", choices=(
+        ("down", "Nhìn từ trên xuống"), ("up", "Nhìn từ trên xuống (camera đảo trục)"), ("none", "Giữ nguyên"))),
+    Field("zoom", "Thu nhỏ hết cỡ bằng", "choice", "wheel", choices=(
+        ("wheel", "Lăn chuột"), ("key", "Phím O"), ("none", "Không thu nhỏ"))),
+    Field("zoom_in", "Sau đó phóng to lại (nấc)", "int", 0, 0, 50),
+    Field("load_wait", "Chờ map tải xong tối đa (giây)", "float", 30, 0, 600),
+    Field("guard", "Kiểm tra camera trước khi đặt và nâng trụ", "bool", True),
+    Field("reset_after", "Căn lại sau mấy lần hụt liên tiếp (0 = tắt)", "int", 2, 0, 50),
+    Field("max_resets", "Số lần căn lại tối đa mỗi ván", "int", 3, 0, 50),
+)
+CAMERA_IMAGES = ("reference", "ui_mask")
+
+
+def _clean_camera(raw: dict, detect: dict) -> dict:
+    out = {f.name: clean_value(f, raw.get(f.name, f.default)) for f in CAMERA_FIELDS}
+    image = Field("", "", "image")
+    # Bản thử trước lưu ảnh chuẩn ở detect.camera_ref.
+    out["reference"] = clean_value(image, raw.get("reference") or detect.get("camera_ref") or "")
+    out["ui_mask"] = clean_value(image, raw.get("ui_mask") or "")
+    return out
+
+
 def new_macro(name="Macro mới", map_name="", difficulty="", author="") -> dict:
     return clean_macro({"format": FORMAT, "version": FORMAT_VERSION, "meta": {
         "name": name, "map": map_name, "difficulty": difficulty, "author": author}})
@@ -298,9 +318,9 @@ def clean_macro(raw: Any) -> dict:
         "detect": {
             "wave_region": clean_region(detect.get("wave_region")),
             "money_region": clean_region(detect.get("money_region")),
-            **{k: clean_value(Field("", "", "image"), detect.get(k) or "")
-               for k in ("panel_image", "camera_ref")},
+            "panel_image": clean_value(Field("", "", "image"), detect.get("panel_image") or ""),
             "deselect": clean_value(Field("", "", "points"), [deselect])[0] if deselect else None},
+        "camera": _clean_camera(section("camera"), detect),
         "rebuild": {f.name: clean_value(f, rebuild.get(f.name, f.default)) for f in REBUILD_FIELDS},
         "tasks": items("tasks", "Tác vụ", clean_task),
         "intro": items("intro", "Bước vào trận", clean_step),
@@ -381,7 +401,7 @@ def describe(s: dict) -> str:
         return "có ảnh mẫu" if s["image"] else "CHƯA CÓ ẢNH"
     cost = f", khi đủ {s['cost']:,}" if s.get("cost") else ""
     if k == "camera":
-        return f"thu nhỏ {s['zoom']:g}s, {'giữ góc' if s['pitch'] == 'none' else 'nhìn từ trên xuống'}"
+        return "về góc chuẩn rồi mới chạy tiếp"
     if k == "place":
         return f"{s['tower']}: phím {s['key'].upper()} tại ({s['x']}, {s['y']}){cost}"
     if k == "upgrade":

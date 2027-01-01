@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import vision
 from .backend import frame
+from .camera import Calibrator
 
 
 class Stop(Exception):
@@ -72,6 +73,7 @@ class Options:
     speed: float = 1.0
     extra_delay: float = 0.0
     run_intro: bool = False
+    snapshot: bool = False  # chỉ căn camera và chụp góc chuẩn, kết quả ở Player.snapshot
     start_index: int = 0    # chạy thử từ một bước, chỉ áp dụng vòng đầu
 
 
@@ -101,6 +103,7 @@ class Player(threading.Thread):
         self._stop_event = threading.Event()
         self.clock = clock or Clock(self._stop_event)
         self.error = ""
+        self.snapshot: dict = {}
         self.towers: dict[str, dict] = {}
         self._held_keys: list = []
         self._held_buttons: list = []
@@ -112,7 +115,8 @@ class Player(threading.Thread):
         self._repairing = False
         self._reconnecting = False
         self.latency = 0.0       # thời gian game phản hồi, đo từ các lần kiểm chứng
-        self.shift = (0, 0)      # bản đồ lệch so với góc nhìn chuẩn bao nhiêu pixel
+        self.camera = Calibrator(self)
+        self._misses = 0         # số thao tác trụ hụt liên tiếp
 
     # ---------------------------------------------------------------- điều khiển
     def stop(self):
@@ -124,7 +128,13 @@ class Player(threading.Thread):
     def run(self):
         try:
             self._prepare()
-            self._main()
+            if self.opt.snapshot:
+                try:
+                    self.snapshot = self.camera.snapshot()
+                except RuntimeError as e:
+                    raise Stop(f"không lưu được góc chuẩn: {e}") from None
+            else:
+                self._main()
             self.log("Đã chạy xong.")
         except Stop as e:
             self.error = str(e)
@@ -180,7 +190,8 @@ class Player(threading.Thread):
             self.log("Chưa chọn vùng đọc tiền nên không kiểm chứng được các bước nâng cấp.")
 
     def _reset_match(self):
-        self.towers, self._debt, self.shift = {}, 0.0, (0, 0)
+        self.towers, self._debt, self._misses = {}, 0.0, 0
+        self.camera.ran, self.camera.resets, self.camera.pose, self.camera.live = False, 0, None, None
         now = self.clock.now()
         self._tasks = [dict(t) for t in self.macro["tasks"]]
         self._due = {i: now + t["interval"] for i, t in enumerate(self._tasks)}
@@ -463,49 +474,17 @@ class Player(threading.Thread):
             self.log("Đã bấm nhiều lần nhưng nút vẫn còn, chạy tiếp.")
 
     def _do_camera(self, s):
-        """Ép camera về giới hạn cuối của game: kết quả không phụ thuộc độ nhạy chuột hay FPS."""
         if self.game.background:
             self.log("Chạy ngầm không xoay được camera, bỏ qua bước chuẩn hoá.")
             return
-        data = self.macro["detect"]["camera_ref"]
-        reference = vision.decode_image(data) if data else None
-        for attempt in range(1 + (self.settings["retries"] if reference is not None else 0)):
-            self._camera_sequence(s)
-            if reference is None:
-                return
-            score, dx, dy = vision.view_shift(reference, self._frame())
-            if score >= 0.6:
-                self.shift = (dx, dy) if math.hypot(dx, dy) > 2 else (0, 0)
-                self.log(f"Camera khớp góc chuẩn {score:.0%}" + (
-                    f", bù lệch ({dx}, {dy}) px cho vị trí trụ." if self.shift != (0, 0) else "."))
-                return
-            self.log(f"Camera chưa khớp góc chuẩn ({score:.0%}).")
-            self._sleep(1.0)
+        if self.camera.reference is None:
+            self.log("Chưa lưu góc chuẩn (tab Camera) nên không kiểm tra lại được góc nhìn.")
+        if self.camera.run():
+            return
         if s["on_fail"] == "stop":
-            raise Stop("camera không khớp góc nhìn chuẩn")
+            raise Stop("camera không về được góc chuẩn")
         if s["on_fail"] == "next_loop":
             raise NextLoop()
-
-    def _camera_sequence(self, s):
-        width, height = self.game.ref
-        if s["zoom"]:
-            self._press("o", s["zoom"])
-        if s["pitch"] != "none":
-            self._ready()
-            self.game.move(width // 2, height // 2)
-            self._sleep(0.05)
-            self._button("right", True)
-            self._sleep(0.05)
-            for _ in range(60):  # chỉ kéo dọc nên hướng xoay ngang không đổi
-                self.game.nudge(0, 40 if s["pitch"] == "down" else -40)
-                self._sleep(0.01)
-            self._button("right", False)
-        if s["zoom_in"]:
-            self.game.move(width // 2, height // 2)
-            for _ in range(s["zoom_in"]):
-                self._sleep(0.05)
-                self.game.scroll(1)
-        self._sleep(0.6)
 
     def _do_task(self, s):
         for i, task in enumerate(self._tasks):
@@ -558,9 +537,25 @@ class Player(threading.Thread):
     # ---------------------------------------------------------------- trụ
     # alive: đã có trên bản đồ. upgrades: cấp đã nâng. todo: cấp còn nợ, làm khi rảnh, giữ đúng thứ tự.
     def _tower(self, step):
-        return {"step": step, "x": step["x"] + self.shift[0], "y": step["y"] + self.shift[1],
-                "empty": None, "placed": None, "alive": True, "price": step["cost"],
+        return {"step": step, "empty": None, "placed": None, "alive": True, "price": step["cost"],
                 "upgrades": [], "todo": [], "missing": 0, "retry_at": 0.0, "backoff": 5.0}
+
+    def _spot(self, tower):
+        """Vị trí trụ trên màn hình lúc này, đã bù phần camera lệch so với góc chuẩn."""
+        return self.camera.spot(tower["step"]["x"], tower["step"]["y"])
+
+    def _missed(self, placing) -> bool:
+        """Đếm thao tác hụt liên tiếp. True nếu vừa căn lại camera xong và nên thử lại ngay."""
+        self._misses += 1
+        limit = self.macro["camera"]["reset_after"]
+        if not limit or self._misses < limit or not self.camera.ran:
+            return False
+        misses, self._misses = self._misses, 0
+        if placing:
+            return self.camera.reset(f"Hụt {misses} lần liên tiếp")
+        before = self.camera.resets
+        # Nâng hụt thường do thiếu tiền hay hết cấp: chỉ căn lại khi đo thấy camera lệch thật.
+        return self.camera.guard(force=True) and self.camera.resets > before
 
     def _get_tower(self, name):
         if name not in self.towers:
@@ -578,7 +573,7 @@ class Player(threading.Thread):
         self._sleep(0.25)
 
     def _patch(self, tower):
-        return vision.patch(self._frame(), tower["x"], tower["y"], self.macro["rebuild"]["patch"])
+        return vision.patch(self._frame(), *self._spot(tower), self.macro["rebuild"]["patch"])
 
     def _changed(self, tower):
         """Ảnh vùng trụ nếu khác hẳn đất trống, ngược lại None."""
@@ -603,6 +598,8 @@ class Player(threading.Thread):
         start = self.clock.now()
         tower = self.towers[s["tower"]] = self._tower(s)
         done = self._place(tower, self.settings["retries"])
+        if not done and self._missed(placing=True):
+            done = self._place(tower, self.settings["retries"])
         self._debt += max(0.0, self.clock.now() - start - 0.1)
         if not done:
             self._failed(s, tower, f"chưa đặt được {s['tower']}")
@@ -612,10 +609,11 @@ class Player(threading.Thread):
     def _place(self, tower, retries) -> bool:
         s = tower["step"]
         tower["alive"] = True
+        self.camera.guard()
         if not s["verify"] and not self.macro["rebuild"]["enabled"]:
             self._press(s["key"])
             self._sleep(0.15)
-            self._click(tower["x"], tower["y"])
+            self._click(*self._spot(tower))
             return True
         self._clear_view()
         tower["empty"] = self._patch(tower)
@@ -630,7 +628,7 @@ class Player(threading.Thread):
             if not late:
                 self._press(s["key"])
                 self._sleep(0.15)
-                self._click(tower["x"], tower["y"])
+                self._click(*self._spot(tower))
                 if watch:
                     watch.sent_at = self.clock.now()
             if late or self._place_confirmed(tower, watch):
@@ -640,6 +638,7 @@ class Player(threading.Thread):
                 if tower["placed"] is None:  # hiệu ứng rơi/dựng trụ chưa xong
                     self._sleep(0.5)
                     tower["placed"] = self._changed(tower)
+                self._misses = 0
                 return True
         self._press(self.settings["key_cancel"])
         tower["alive"] = not s["verify"]
@@ -666,7 +665,7 @@ class Player(threading.Thread):
             return False
         if not self.macro["detect"]["panel_image"]:
             return True
-        self._click(tower["x"], tower["y"])
+        self._click(*self._spot(tower))
         return self._panel_open(self._patience)
 
     def _do_upgrade(self, s):
@@ -681,6 +680,8 @@ class Player(threading.Thread):
                 continue
             start = self.clock.now()
             done = self._upgrade(tower, item, self.settings["retries"])
+            if not done and self._missed(placing=False):
+                done = self._upgrade(tower, item, self.settings["retries"])
             self._debt += max(0.0, self.clock.now() - start - 0.1)
             if not done:
                 if s["on_fail"] == "later":
@@ -689,6 +690,7 @@ class Player(threading.Thread):
 
     def _upgrade(self, tower, item, retries) -> bool:
         name = tower["step"]["tower"]
+        self.camera.guard()
         watch = self._watch_money(item["cost"]) if item["verify"] else None
         for attempt in range(1 + (retries if item["verify"] else 0)):
             spent = 0
@@ -698,7 +700,7 @@ class Player(threading.Thread):
                 if not spent:
                     self.log(f"{name}: chưa nâng được, thử lại lần {attempt}.")
             if not spent:
-                self._click(tower["x"], tower["y"])
+                self._click(*self._spot(tower))
                 if item["verify"] and self.macro["detect"]["panel_image"]:
                     if not self._panel_open(self._patience):
                         continue  # chưa chọn trúng trụ, đừng bấm phím nâng cấp
@@ -713,6 +715,7 @@ class Player(threading.Thread):
                 tower["upgrades"].append(item)
                 self._sleep(0.1)
                 self._refresh(tower)
+                self._misses = 0
                 return True
         self._clear_view()
         return False
@@ -726,7 +729,7 @@ class Player(threading.Thread):
                 tower["placed"] = now
 
     def _tower_key(self, tower, setting):
-        self._click(tower["x"], tower["y"])
+        self._click(*self._spot(tower))
         self._sleep(0.15)
         self._press(self.settings[setting])
         self._sleep(0.1)
@@ -749,10 +752,16 @@ class Player(threading.Thread):
             return
         img = self._frame()
         for tower in watched:
-            now = vision.patch(img, tower["x"], tower["y"], cfg["patch"])
+            now = vision.patch(img, *self._spot(tower), cfg["patch"])
             gone = vision.looks_empty(now, tower["empty"], tower["placed"])
             tower["missing"] = tower["missing"] + 1 if gone else 0
             if tower["missing"] >= cfg["confirm"]:
+                resets = self.camera.resets
+                # Camera lệch cũng làm mọi trụ "biến mất": phải chắc góc nhìn đúng rồi mới kết luận.
+                if not self.camera.guard(force=True) or self.camera.resets != resets:
+                    for t in watched:
+                        t["missing"] = 0
+                    return
                 self.log(f"{tower['step']['tower']} đã bị phá, sẽ xây lại.")
                 tower.update(alive=False, placed=None, missing=0, retry_at=0.0, backoff=5.0,
                              todo=tower["upgrades"] + tower["todo"], upgrades=[])
@@ -782,6 +791,7 @@ class Player(threading.Thread):
             if not self._affordable(tower, tower["price"]):
                 return
             if not self._place(tower, 0):
+                self._missed(placing=True)
                 self._postpone(tower)
                 return
             self.log(f"{name}: đã đặt lại được.")
@@ -790,6 +800,7 @@ class Player(threading.Thread):
             if not self._affordable(tower, item["cost"]):
                 return
             if not self._upgrade(tower, item, 0):
+                self._missed(placing=False)
                 self._postpone(tower)
                 return
             tower["todo"].pop(0)

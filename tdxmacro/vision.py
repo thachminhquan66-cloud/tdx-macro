@@ -183,20 +183,6 @@ def encode_photo(img: np.ndarray, quality=85) -> str:
     return base64.b64encode(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])[1].tobytes()).decode()
 
 
-def view_shift(reference: np.ndarray, img: np.ndarray) -> tuple[float, int, int]:
-    """So góc nhìn hiện tại với góc chuẩn: (độ giống, lệch x, lệch y).
-
-    Lấy phần giữa ảnh chuẩn (ít UI) đi tìm trong ảnh hiện tại, nên đo được cả phần bản đồ bị
-    dịch đi do nhân vật đứng khác chỗ.
-    """
-    if reference.shape[:2] != img.shape[:2]:
-        reference = cv2.resize(reference, (img.shape[1], img.shape[0]))
-    a, b = (cv2.GaussianBlur(cv2.cvtColor(i, cv2.COLOR_BGR2GRAY), (5, 5), 0) for i in (reference, img))
-    h, w = a.shape
-    score, x, y = _match(b, a[h // 5:h * 4 // 5, w // 5:w * 4 // 5])
-    return score, x - w // 5, y - h // 5
-
-
 def patch(img: np.ndarray, x: int, y: int, size: int) -> np.ndarray:
     half = size // 2
     x = min(max(x, half), img.shape[1] - half)

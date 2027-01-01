@@ -4,6 +4,7 @@ QMainWindow, QDialog, QMessageBox { background: #14171c; }
 QWidget { color: #e3e7ec; }
 QLabel[role="hint"] { color: #8d97a5; font-size: 9pt; }
 QLabel[role="title"] { font-size: 15pt; font-weight: 600; }
+QLabel#preview { background: #0f1216; border: 1px solid #262c36; border-radius: 5px; color: #8d97a5; }
 QFrame#side, QFrame#bar { background: #1a1e25; border: none; }
 QPushButton, QToolButton { background: #262c36; border: 1px solid #343c49; border-radius: 5px; padding: 6px 12px; }
 QPushButton:hover, QToolButton:hover { background: #2f3743; }

@@ -1,4 +1,6 @@
 import os
+import time
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
@@ -76,21 +78,27 @@ def test_run_updates_ui(win, monkeypatch):
     assert [e[1] for e in game.log if e[0] == "kdown"] == list("abcd")
 
 
-def test_calibrate_saves_reference_and_adds_step(win, monkeypatch):
-    from tdxmacro import backend, vision
-    game = FakeGame(FakeClock())
-    game.pitch = 200
+def test_calibrate_saves_profile_and_same_map_reuses_it(win, monkeypatch):
+    from fake_game import FakeCamera
+    from tdxmacro import backend
+    from tdxmacro.ui import main_window
+    game = FakeCamera(SimpleNamespace(now=time.monotonic))  # player ở đây chạy theo giờ thật
     monkeypatch.setattr(backend, "create", lambda *a: game)
-    monkeypatch.setattr("tdxmacro.ui.main_window.time.sleep", lambda s: None)
     win.game = game
     win.calibrate_camera()
-    win.player.join(20)
+    win.player.join(30)
     for _ in range(50):
         app.processEvents()
-    assert win.player is None and game.pitch == 0
+    assert win.player is None and game.pitch == 80, win.log_box.toPlainText()
     assert [s["type"] for s in win.macro["steps"]] == ["camera"] + ["key"] * 4
-    reference = vision.decode_image(win.macro["detect"]["camera_ref"])
-    assert vision.view_shift(reference, backend.frame(game))[0] > 0.9
+    profile = win.macro["camera"]
+    assert profile["reference"] and profile["ui_mask"] and not win.camera_label.pixmap().isNull()
+    monkeypatch.setattr(main_window.FormDialog, "ask", lambda self: {"name": "", "map": "oil rig", "difficulty": "Elite"})
+    win.new_macro()
+    assert win.macro["meta"]["difficulty"] == "Elite" and win.macro["camera"] == profile
+    assert [s["type"] for s in win.macro["steps"]] == ["camera"]
+    win.camera_form.widgets["max_resets"].setValue(7)
+    assert win.library.load(win.path)["camera"]["max_resets"] == 7
 
 
 def test_convert_recorded_clicks(win):
