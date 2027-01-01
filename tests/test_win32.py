@@ -174,7 +174,7 @@ def test_listener_records(window):
     events, shots = listener.take()
     steps = build_steps(events)
     listener.stop()
-    assert [img.shape for img in shots.values()] == [(720, 1280, 3)]    # mỗi cú bấm chuột trái kèm một khung hình
+    assert [img.shape[1::-1] for img in shots.values()] == [tuple(window.ref)]     # mỗi cú bấm chuột trái kèm một khung hình
     assert [s["type"] for s in steps] == ["key", "click"]
     assert steps[0]["key"] == "2" and (steps[1]["x"], steps[1]["y"]) == (310, 220)
     assert hotkeys == ["f9"]
