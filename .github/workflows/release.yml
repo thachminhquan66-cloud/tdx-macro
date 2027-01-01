@@ -1,0 +1,52 @@
+# Phát hành bản mới: tab Actions > Release > Run workflow > nhập số phiên bản.
+# Ứng dụng của mọi người sẽ thấy bản này khi kiểm tra cập nhật.
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Số phiên bản, ví dụ 1.0.0"
+        required: true
+      notes:
+        description: "Có gì mới (hiện trong hộp thoại cập nhật)"
+        required: false
+permissions:
+  contents: read
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+  release:
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      PYTHONUTF8: "1"
+      VERSION: ${{ inputs.version }}
+      NOTES: ${{ inputs.notes }}
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: python scripts/stamp.py "$env:VERSION" "$env:GITHUB_REPOSITORY"
+      - run: pyinstaller --noconfirm TDXMacro.spec
+      - name: Chạy thử file exe
+        run: |
+          $p = Start-Process dist/TDXMacro.exe -ArgumentList "--selftest" -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "selftest qua gio" }
+          if ($p.ExitCode -ne 0) { throw "selftest loi: $($p.ExitCode)" }
+      - name: Tạo release
+        run: |
+          $version = $env:VERSION.TrimStart("v")
+          $hash = (Get-FileHash dist/TDXMacro.exe -Algorithm SHA256).Hash.ToLower()
+          Set-Content -NoNewline -Encoding ascii dist/TDXMacro.exe.sha256 "$hash  TDXMacro.exe"
+          $notes = if ($env:NOTES) { $env:NOTES } else { "TDX Macro $version" }
+          gh release create "v$version" dist/TDXMacro.exe dist/TDXMacro.exe.sha256 --target "$env:GITHUB_SHA" --title "TDX Macro $version" --notes "$notes"
