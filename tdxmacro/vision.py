@@ -2,21 +2,82 @@
 from __future__ import annotations
 
 import base64
+import math
 import re
+import threading
 import unicodedata
 
 import cv2
 import numpy as np
 
 _ocr = None
+_lock = threading.Lock()    # lúc ghi, luồng theo dõi và giao diện có thể cùng đọc chữ
 
 
 def _engine():
     global _ocr
     if _ocr is None:  # nạp model mất khoảng một giây nên chỉ nạp khi cần
         from rapidocr_onnxruntime import RapidOCR
-        _ocr = RapidOCR(intra_op_num_threads=2)
+        _ocr = RapidOCR(intra_op_num_threads=1)     # nhường CPU cho game; thêm luồng chỉ nhanh hơn 10 ms
     return _ocr
+
+
+def find_lines(img: np.ndarray, zoom=1.0) -> list[tuple]:
+    """Khung (trái, trên, phải, dưới) của từng dòng chữ. Phóng to giúp thấy chữ nhỏ."""
+    if img.size == 0:
+        return []
+    if zoom != 1:
+        img = cv2.resize(img, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC if zoom > 1 else cv2.INTER_AREA)
+    with _lock:
+        det = _engine().text_det
+        det.limit_type = "max"  # ảnh đã đúng cỡ, đừng để thư viện tự phóng to dải ảnh dẹt
+        try:
+            boxes, _ = det(img)
+        finally:
+            det.limit_type = "min"
+    return [tuple(float(v) / zoom for v in (*box.min(axis=0), *box.max(axis=0)))
+            for box in ([] if boxes is None else boxes)]
+
+
+def read_lines(img: np.ndarray, zoom=1.0) -> list[tuple]:
+    """Tìm và đọc mọi dòng chữ: [(khung, chữ, độ chắc)]."""
+    return [(box, *read_chars(crop_box(img, box))) for box in find_lines(img, zoom)]
+
+
+def crop_box(img: np.ndarray, box) -> np.ndarray:
+    h, w = img.shape[:2]
+    x0, y0, x1, y1 = box
+    return img[max(0, round(y0)):min(h, max(0, round(y1))), max(0, round(x0)):min(w, max(0, round(x1)))]
+
+
+def read_chars(img: np.ndarray, allowed="") -> tuple[str, float]:
+    """Đọc một dòng chữ nhỏ, trả về (chữ, độ chắc 0-1).
+
+    allowed giới hạn bảng ký tự: ô chỉ có số thì không thể bị đọc nhầm thành chữ cái hay chữ Hán.
+    """
+    if img.size == 0 or min(img.shape[:2]) < 4:
+        return "", 0.0
+    h, w = img.shape[:2]
+    width = max(16, math.ceil(48 * w / h))
+    img = cv2.resize(img, (width, 48), interpolation=cv2.INTER_CUBIC if h < 48 else cv2.INTER_AREA)
+    batch = np.zeros((1, 3, 48, max(320, width)), np.float32)   # model học trên ảnh rộng 320, hẹp hơn đọc kém hẳn
+    batch[0, :, :, :width] = img.transpose(2, 0, 1) / 127.5 - 1
+    with _lock:
+        rec = _engine().text_rec
+        probs = rec.session(batch)[0][0]
+    chars = rec.postprocess_op.character
+    if allowed:
+        keep = [0] + [chars.index(c) for c in allowed]
+        picks = [keep[i] for i in probs[:, keep].argmax(axis=1)]
+    else:
+        picks = probs.argmax(axis=1)
+    text, sure, last = "", [], 0
+    for t, pick in enumerate(picks):    # quy tắc CTC: bỏ ký tự lặp liền nhau và ký tự trống (0)
+        if pick != last and pick:
+            text += chars[pick]
+            sure.append(float(probs[t, pick]))
+        last = pick
+    return text, sum(sure) / len(sure) if sure else 0.0
 
 
 def crop(img: np.ndarray, region) -> np.ndarray:
@@ -33,7 +94,8 @@ def read_line(img: np.ndarray) -> str:
     scale = 48 / img.shape[0]
     img = cv2.resize(img, None, fx=scale, fy=scale,
                      interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
-    result, _ = _engine()(img, use_det=False, use_cls=False, use_rec=True)
+    with _lock:
+        result, _ = _engine()(img, use_det=False, use_cls=False, use_rec=True)
     return " ".join(r[0] for r in result or [])
 
 
@@ -41,7 +103,8 @@ def read_all(img: np.ndarray) -> str:
     """Đọc mọi dòng chữ trong ảnh, dùng để nhận ra hộp thoại mất kết nối."""
     if img.size == 0:
         return ""
-    result, _ = _engine()(img, use_cls=False)
+    with _lock:
+        result, _ = _engine()(img, use_cls=False)
     return " ".join(r[1] for r in result or [])
 
 

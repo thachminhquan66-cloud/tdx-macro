@@ -30,18 +30,28 @@ def motion(a: np.ndarray, b: np.ndarray) -> float:
 
 @dataclass
 class Pose:
-    """Góc nhìn hiện tại so với ảnh chuẩn. matrix đưa toạ độ trên ảnh chuẩn sang ảnh hiện tại."""
+    """Góc nhìn hiện tại so với ảnh chuẩn. matrix (3x3) đưa toạ độ trên ảnh chuẩn sang ảnh hiện tại."""
     matrix: np.ndarray
     inliers: int
     size: tuple
+    lean: float = 0.0       # độ nghiêng của camera, xem _flatten
+
+    def _local(self) -> np.ndarray:
+        """Phép xoay + co giãn ngay giữa màn hình, đã bỏ phần méo do camera nghiêng."""
+        cx, cy = self.size[0] / 2, self.size[1] / 2
+        flat = _flatten(self.lean, self.size)
+        m = flat @ self.matrix @ np.linalg.inv(flat)
+        (x0, y0), (x1, y1), (x2, y2) = (_project(m, x, y) for x, y in ((cx, cy), (cx + 1, cy), (cx, cy + 1)))
+        return np.array([[x1 - x0, x2 - x0], [y1 - y0, y2 - y0]])
 
     @property
     def angle(self) -> float:
-        return math.degrees(math.atan2(self.matrix[1, 0], self.matrix[0, 0]))
+        m = self._local()
+        return math.degrees(math.atan2(m[1, 0], m[0, 0]))
 
     @property
     def scale(self) -> float:
-        return math.hypot(self.matrix[0, 0], self.matrix[1, 0])
+        return math.sqrt(abs(np.linalg.det(self._local())))
 
     @property
     def shift(self) -> tuple[float, float]:
@@ -51,17 +61,61 @@ class Pose:
         return x - cx, y - cy
 
     def map(self, x, y) -> tuple[float, float]:
-        m = self.matrix
-        return m[0, 0] * x + m[0, 1] * y + m[0, 2], m[1, 0] * x + m[1, 1] * y + m[1, 2]
+        return _project(self.matrix, x, y)
+
+    def unmap(self, x, y) -> tuple[float, float]:
+        """Ngược lại: điểm trên màn hình hiện tại nằm ở đâu trên ảnh chuẩn."""
+        return _project(np.linalg.inv(self.matrix), x, y)
 
     def good(self) -> bool:
-        """Đủ gần góc chuẩn để bù bằng phép tính; xa hơn thì phải chỉnh lại camera."""
-        return (abs(self.angle) <= 2 and abs(self.scale - 1) <= 0.04
-                and math.hypot(*self.shift) <= 0.15 * self.size[0])
+        """Đúng hướng và độ cao của góc chuẩn. Lệch ngang dọc do nhân vật đứng chỗ khác thì bù được hết bằng phép tính."""
+        return abs(self.angle) <= 2 and abs(self.scale - 1) <= 0.04
 
     def __str__(self):
         return (f"xoay {self.angle:+.1f}°, zoom {self.scale:.0%}, lệch ({self.shift[0]:+.0f}, "
                 f"{self.shift[1]:+.0f}) px")
+
+
+def _project(m, x, y) -> tuple[float, float]:
+    u, v, w = m @ (x, y, 1.0)
+    return float(u / w), float(v / w)
+
+
+def _flatten(lean: float, size) -> np.ndarray:
+    """Phép chiếu nắn ảnh về như nhìn thẳng đứng xuống đất.
+
+    Roblox chỉ cho cúi camera tới 80 độ nên phần dưới màn hình luôn gần hơn phần trên một chút. Nắn xong thì
+    đi lại, xoay ngang và zoom chỉ còn là tịnh tiến, xoay và co giãn.
+    """
+    cx, cy = size[0] / 2, size[1] / 2
+    move = np.array([[1, 0, -cx], [0, 1, -cy], [0, 0, 1.0]])
+    return np.linalg.inv(move) @ np.array([[1, 0, 0], [0, 1, 0], [0, lean, 1.0]]) @ move
+
+
+def _fit_level(src, dst, size):
+    """Ma trận src -> dst khi camera giữ nguyên góc dọc: (ma trận, mặt nạ điểm khớp, độ nghiêng), None nếu không có."""
+    def flat(points, lean):
+        return cv2.perspectiveTransform(points[:, None], _flatten(lean, size))[:, 0]
+
+    def fit(lean, reach):
+        m, used = cv2.estimateAffinePartial2D(flat(src, lean), flat(dst, lean), method=cv2.RANSAC,
+                                              ransacReprojThreshold=reach, maxIters=3000, confidence=0.995)
+        return (0, None, None, lean) if m is None else (int(used.sum()), m, used, lean)
+    count, m, used, lean = max((fit(v, 5) for v in (0, 2e-4, 4e-4)), key=lambda r: r[0])
+    if not count:
+        return None
+    # Độ nghiêng phụ thuộc góc nhìn rộng hay hẹp của game: lấy giá trị làm các điểm khớp sát nhất.
+    keep, errors = used.ravel() > 0, []
+    for lean in np.arange(0, 7e-4, 2e-5):
+        a, b = (flat(p[keep], lean) @ (1, 1j) for p in (src, dst))
+        a, b = a - a.mean(), b - b.mean()
+        errors.append((float(np.abs(b - (np.vdot(a, b) / max(np.vdot(a, a).real, 1e-9)) * a).mean()), lean))
+    better = fit(min(errors)[1], 4)
+    if better[0] >= .8 * count:
+        count, m, used, lean = better
+    bend = _flatten(lean, size)
+    m = np.linalg.inv(bend) @ np.vstack([m, [0, 0, 1]]) @ bend
+    return m / m[2, 2], used, lean
 
 
 def ui_mask(before: np.ndarray, after: np.ndarray) -> np.ndarray:
@@ -82,7 +136,8 @@ class View:
     """Ảnh một góc nhìn kèm các điểm đặc trưng để so với ảnh khác."""
     _orb = None
 
-    def __init__(self, img: np.ndarray, mask: np.ndarray | None = None):
+    def __init__(self, img: np.ndarray, mask: np.ndarray | None = None, hide=None):
+        """mask: phần UI cố định. hide: (x, y, rộng, cao) của bảng trụ đang mở."""
         if View._orb is None:
             View._orb = cv2.ORB_create(1500, fastThreshold=8)
         h, w = img.shape[:2]
@@ -90,11 +145,14 @@ class View:
         allowed[int(h * .1):int(h * .86), int(w * .04):int(w * .96)] = 255  # mép màn hình luôn nhiều UI
         if mask is not None:
             allowed[cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST) > 0] = 0
+        if hide:
+            x, y, wide, tall = hide
+            allowed[max(0, y - 8):y + tall + 8, max(0, x - 8):x + wide + 8] = 0
         self.size = (w, h)
         self.points, self.codes = View._orb.detectAndCompute(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), allowed)
 
-    def locate(self, other: View) -> Pose | None:
-        """Góc nhìn của `other` so với ảnh này, None nếu không nhận ra."""
+    def locate(self, other: View, tilt=False) -> Pose | None:
+        """Góc nhìn của `other` so với ảnh này, None nếu không nhận ra. tilt: chấp nhận cả khi góc dọc khác nhau."""
         if self.codes is None or other.codes is None or len(other.codes) < 2 or len(self.codes) < 2:
             return None
         pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(self.codes, other.codes, k=2)
@@ -104,9 +162,14 @@ class View:
         src = np.float32([self.points[m.queryIdx].pt for m in good])
         dst = np.float32([other.points[m.trainIdx].pt for m in good])
         cv2.setRNGSeed(7)
-        matrix, used = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=5,
-                                                   maxIters=3000, confidence=0.995)
-        inliers = int(used.sum()) if matrix is not None else 0
+        found = _fit_level(src, dst, self.size)
+        matrix, used, lean = found or (None, None, 0.0)
+        inliers = int(used.sum()) if found else 0
+        if tilt:
+            full, kept = cv2.findHomography(src, dst, cv2.RANSAC, 4, maxIters=3000, confidence=0.995)
+            # Góc dọc khác nhau thì cần phép chiếu đầy đủ; chỉ dùng khi nó giải thích được thêm hẳn nhiều điểm.
+            if full is not None and kept.sum() > 1.25 * inliers + 10:
+                matrix, used, inliers, lean = full / full[2, 2], kept, int(kept.sum()), 0.0
         if inliers < MIN_INLIERS or inliers < 0.2 * len(good):
             return None
         # Bản đồ thật khớp ở nhiều nơi; một cụm chữ UI sót lại chỉ khớp ở một góc.
@@ -114,8 +177,49 @@ class View:
             cells = {(int(x * 6 / self.size[0]), int(y * 4 / self.size[1])) for x, y in side[used.ravel() > 0]}
             if len(cells) < 6:
                 return None
-        pose = Pose(matrix, inliers, self.size)
+        pose = Pose(matrix, inliers, self.size, lean)
         return pose if 0.3 < pose.scale < 3 else None
+
+
+class Locator:
+    """Biết góc nhìn hiện tại so với ảnh chuẩn, kể cả khi đã đi xa tới mức hai ảnh không còn điểm chung.
+
+    Trên đường đi, nó ghi nhớ vài góc nhìn làm mốc. Ảnh mới chỉ cần khớp với một mốc bất kỳ, và quay lại
+    chỗ cũ thì khớp lại mốc cũ nên sai số không cộng dồn mãi.
+    """
+    MOST = 40       # số mốc giữ lại
+
+    def __init__(self, reference: View, mask=None, tilt=False):
+        self.mask, self.tilt = mask, tilt
+        self.marks = [(reference, np.eye(3), MIN_FEATURES)]     # (góc nhìn, ma trận từ ảnh chuẩn, độ khớp ban đầu)
+        self.last = 0       # mốc khớp lần trước
+        self.lost = 0       # số lần liên tiếp không khớp mốc nào
+        self.pose: Pose | None = None
+
+    def measure(self, img: np.ndarray, hide=None) -> Pose | None:
+        view = View(img, self.mask, hide)
+        recent = list(range(len(self.marks) - 1, 0, -1))
+        skip = 4 * self.lost % max(1, len(recent))      # đang lạc thì mỗi lần thử sang một nhóm mốc khác
+        for i in list(dict.fromkeys((0, self.last, *recent[skip:], *recent[:skip])))[:6]:
+            mark, base, usual = self.marks[i]
+            step = mark.locate(view, self.tilt)
+            if step is None:
+                continue
+            matrix, self.lost = step.matrix @ base, 0
+            self.pose = Pose(matrix / matrix[2, 2], step.inliers, step.size, step.lean)
+            self.last = i
+            # Khớp còn ít: bản đồ đã nhiều trụ hơn, hoặc camera đã đi khá xa mốc này. Đặt mốc mới tại đây.
+            if 2 * MIN_INLIERS <= step.inliers < 0.5 * usual:
+                self.last = len(self.marks)
+                self.marks.append((view, self.pose.matrix, min(len(view.points) * .6, 2 * step.inliers)))
+                if len(self.marks) > self.MOST:
+                    del self.marks[1]
+                    self.last -= 1
+            elif step.inliers > usual:
+                self.marks[i] = (mark, base, step.inliers)
+            return self.pose
+        self.lost += 1
+        return None
 
 
 def _wrap(angle: float) -> float:
@@ -134,7 +238,7 @@ class Calibrator:
         self.mask = None if mask is None else mask[:, :, 0]
         self.reference = None if picture is None else View(picture, self.mask)
         self.pose: Pose | None = None     # góc nhìn hiện tại, None = dùng nguyên toạ độ đã ghi
-        self.live = None                  # (View, Pose) lần khớp gần nhất, dùng khi bản đồ đã kín trụ
+        self.locator = None
         self.gain = None                  # độ xoay ngang trên mỗi pixel, đo tại chỗ
         self.flip = 1                     # -1 nếu phát hiện game đang đảo trục dọc
         self.lag = 0.1                    # thời gian từ lúc gửi input tới khi hình đổi
@@ -147,17 +251,23 @@ class Calibrator:
         x, y = self.pose.map(x, y)
         return round(x), round(y)
 
+    def visible(self, x, y) -> bool:
+        """Điểm này trên màn hình có click được không: trong khung hình và không nằm dưới HUD."""
+        w, h = self.p.game.ref
+        middle = abs(x / w - .5)
+        return (.01 * w < x < .99 * w and .08 * h < y < .97 * h
+                and not (middle < .09 and y < .17 * h or middle < .33 and y > .85 * h))
+
     def measure(self) -> Pose | None:
-        view = View(self.p._frame(), self.mask)
-        pose = self.reference.locate(view)
-        if pose is None and self.live:
-            step = self.live[0].locate(view)
-            if step:  # ghép hai phép biến đổi: ảnh chuẩn -> lần khớp gần nhất -> hiện tại
-                full = np.vstack([step.matrix, [0, 0, 1]]) @ np.vstack([self.live[1].matrix, [0, 0, 1]])
-                pose = Pose(full[:2], step.inliers, step.size)
-        if pose and pose.good() and pose.inliers >= 2 * MIN_INLIERS:
-            self.live = (view, pose)
-        return pose
+        if self.locator is None:
+            self.locator = Locator(self.reference, self.mask)
+        panel = self.p.view.panel
+        return self.locator.measure(self.p._frame(), panel and panel.rect)
+
+    def forget(self):
+        """Ván mới: bản đồ trống trở lại, mọi mốc cũ đều bỏ."""
+        self.pose = self.locator = None
+        self.ran, self.resets = False, 0
 
     # ---------------------------------------------------------------- chờ theo hình, không chờ theo giây
     def settle(self, hold=0.3, timeout=3.0) -> np.ndarray:
@@ -304,6 +414,40 @@ class Calibrator:
             if seen is None:
                 self.flip = -self.flip  # có thể cài đặt game đang đảo trục dọc
             self.p._sleep(1.0)
+
+    def bring(self, x, y) -> bool:
+        """Đi bộ tới khi điểm (x, y) của ảnh chuẩn vào hẳn trong khung hình. Vừa đi vừa đo nên không cần biết tốc độ."""
+        w, h = self.p.game.ref
+        speed, stuck = None, 0
+        for _ in range(16):
+            sx, sy = self.spot(x, y)
+            if self.visible(sx, sy) and (speed is None or .1 * w < sx < .9 * w and .2 * h < sy < .78 * h):
+                return True
+            # Cần kéo bản đồ bao nhiêu để điểm đó nằm gọn ở phần giữa màn hình.
+            away = (sx - min(max(sx, .2 * w), .8 * w), sy - min(max(sy, .28 * h), .7 * h))
+            axis = int(abs(away[1]) > abs(away[0]))
+            if stuck and abs(away[1 - axis]) > 20:
+                axis = 1 - axis     # vướng vật cản hướng này thì đi hướng kia trước
+            key = ("ad", "ws")[axis][away[axis] > 0]
+            hold = .3 if speed is None else min(max(abs(away[axis]) / speed, .08), 1.5)
+            before = self.pose.shift
+            self.p._ready()
+            self.p._key(key, True)
+            if stuck:
+                self.p._press("space")
+            self.p._sleep(hold)
+            self.p._key(key, False)
+            self.settle(hold=.15, timeout=1.5)
+            pose = self.measure()
+            if pose is None or not pose.good():
+                return False
+            self.pose, moved = pose, math.dist(before, pose.shift)
+            stuck = stuck + 1 if moved < 40 * hold else 0
+            if stuck > 3:
+                return False
+            if not stuck:
+                speed = moved / hold
+        return False
 
     # ---------------------------------------------------------------- canh chừng trong ván
     def guard(self, force=False) -> bool:

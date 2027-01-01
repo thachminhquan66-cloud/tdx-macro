@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from .. import model, vision
-from .picker import Picker, to_pixmap
+from .picker import to_pixmap
 
 
 def hint_label(text):

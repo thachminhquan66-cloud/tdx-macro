@@ -37,8 +37,8 @@ def test_problems():
     m = model.new_macro()
     assert model.problems(m)
     m["steps"] = [new_step("upgrade", tower="X"), new_step("wait_wave"), new_step("place", cost=5),
-                  new_step("click_image"), new_step("task", name="?")]
-    assert len(model.problems(m)) == 5
+                  new_step("click_image"), new_step("task", name="?"), new_step("click_text")]
+    assert len(model.problems(m)) == 4      # chờ wave, chờ tiền thì macro tự đọc HUD, không bắt khoanh vùng nữa
     m["steps"] = [new_step("place"), new_step("upgrade")]
     assert model.problems(m) == []
 

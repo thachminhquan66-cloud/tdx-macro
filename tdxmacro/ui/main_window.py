@@ -4,7 +4,8 @@ import copy
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, Qt, QThread, QTimer, QUrl, Signal
+import cv2
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
                                QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox,
@@ -13,12 +14,15 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QPlainTextEdit, QProgressDialog, QPushButton, QSpinBox,
                                QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
-from .. import backend, model, storage, updater, vision
+from .. import backend, model, report, storage, updater, vision
 from ..build_info import REPO, VERSION
+from ..learn import REVIEW
 from ..player import Options, Player
 from ..recorder import InputListener
+from ..recording import Recording
 from .forms import Form, FormDialog, hint_label
 from .picker import Picker, to_pixmap
+from .strip import Strip
 
 APP = "TDX Macro"
 SECTIONS = (("steps", "Vòng lặp chính"), ("intro", "Vào trận"))
@@ -27,6 +31,7 @@ SECTIONS = (("steps", "Vòng lặp chính"), ("intro", "Vào trận"))
 class Bridge(QObject):
     """Chuyển sự kiện từ luồng khác về luồng giao diện."""
     player = Signal(str, object)
+    recording = Signal(str, object)
     hotkey = Signal(str)
 
 
@@ -44,6 +49,20 @@ class Job(QThread):
             self.done.emit(self.fn(self), None)
         except Exception as e:
             self.done.emit(None, e)
+
+
+def view_text(wave, left, view) -> str:
+    """Những gì macro đang đọc được từ màn hình, viết gọn."""
+    if not view.visible:
+        return "chưa thấy trận"
+    parts = [f"wave {wave}" + ("" if left is None else f" còn {left // 60}:{left % 60:02}")]
+    if view.cash is not None:
+        parts.append(f"{view.cash:,} tiền")
+    if view.towers is not None:
+        parts.append(f"{view.towers} trụ")
+    if view.panel:
+        parts.append(f"{view.panel.name.title()} cấp {'-'.join(map(str, view.panel.levels()))}")
+    return ", ".join(parts)
 
 
 def button(text, slot, tip="", name=""):
@@ -66,12 +85,17 @@ class MainWindow(QMainWindow):
         self.undo_stack: list[str] = []
         self.redo_stack: list[str] = []
         self.player: Player | None = None
+        self.recording: Recording | None = None
+        self.live: list | None = None       # các bước đang hiện dần trong lúc ghi
+        self.box: report.BlackBox | None = None
+        self.strip = Strip()
         self.info_form = None
         self.rebuild_form = None
         self.camera_form = None
         self.recording_since = 0.0
         self.bridge = Bridge()
         self.bridge.player.connect(self._on_player)
+        self.bridge.recording.connect(self._on_recording)
         self.bridge.hotkey.connect(self._on_hotkey)
         self.game = backend.create(self.settings["window_title"])
         self.listener = None
@@ -79,7 +103,6 @@ class MainWindow(QMainWindow):
         self.resize(1120, 760)
         self._build()
         self.reload_library()
-        self._timer = QTimer(self, interval=500, timeout=self._recording_status)
 
     # ================================================================ dựng giao diện
     def _build(self):
@@ -135,6 +158,9 @@ class MainWindow(QMainWindow):
         lay.addSpacing(8)
         self.btn_settings = button("Cài đặt", self.edit_settings)
         lay.addWidget(self.btn_settings)
+        self.btn_report = button("Gói báo lỗi", self.pack_report,
+                                 "Gom nhật ký và ảnh của mấy lần chạy gần nhất thành một file để gửi người hỗ trợ")
+        lay.addWidget(self.btn_report)
         self.btn_update = button("Kiểm tra cập nhật", lambda: self.check_update(True))
         lay.addWidget(self.btn_update)
         return side
@@ -179,7 +205,7 @@ class MainWindow(QMainWindow):
         top.addStretch()
         lay.addLayout(top)
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["#", "Chờ trước (s)", "Hành động", "Chi tiết", "Ghi chú"])
+        self.table.setHorizontalHeaderLabels(["#", "Khi nào", "Hành động", "Chi tiết", "Ghi chú"])
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(30)
         self.table.setShowGrid(False)
@@ -201,7 +227,8 @@ class MainWindow(QMainWindow):
                            ("Return", self.edit_step)):
             QShortcut(QKeySequence(keys), self.table, slot, context=Qt.WidgetShortcut)
         lay.addWidget(self.table, 1)
-        self.empty = hint_label("Chưa có bước nào. Nhấn F9 để ghi thao tác trong game, hoặc bấm “Thêm bước”.")
+        self.empty = hint_label("Chưa có bước nào. Vào game, nhấn F9 rồi chơi một trận thắng như bình thường. Macro tự nhìn "
+                                "màn hình để hiểu từng thao tác, tự dừng ghi khi trận kết thúc.")
         lay.addWidget(self.empty)
         return page
 
@@ -224,7 +251,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.tasks, 1)
         self.rebuild_box = QGroupBox("Xây lại trụ")
         QVBoxLayout(self.rebuild_box).addWidget(hint_label(
-            "So sánh hình tại vị trí trụ với lúc chưa đặt. Chỉ áp dụng cho trụ đặt bằng bước “Đặt trụ”."))
+            "Thấy số trụ trên màn hình giảm mà không phải do bán thì tìm trụ bị mất, đặt lại và nâng lại đúng cấp cũ. "
+            "Chỉ áp dụng cho trụ đặt bằng bước “Đặt trụ”."))
         lay.addWidget(self.rebuild_box)
         return page
 
@@ -232,8 +260,8 @@ class MainWindow(QMainWindow):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 10, 0, 0)
-        lay.addWidget(hint_label("Chọn một lần cho mỗi macro. Các vùng này nằm trong file nên người nhận "
-                                 "macro không phải chọn lại."))
+        lay.addWidget(hint_label("Bình thường không cần chọn gì ở đây: macro tự đọc wave, đồng hồ, tiền, số trụ và bảng trụ "
+                                 "của TDX. Chỉ khoanh tay khi dòng trạng thái báo sai số trong lúc chạy."))
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(10)
@@ -264,9 +292,9 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(0, 10, 0, 0)
         outer.setSpacing(18)
         left = self.camera_lay = QVBoxLayout()
-        left.addWidget(hint_label("Vào đầu ván rồi bấm “Căn camera và lưu góc chuẩn”, làm trước khi ghi vị trí trụ. "
-                                  "Mỗi ván sau, bước Chuẩn hoá camera đưa góc nhìn về đúng ảnh này: ép góc dọc, thu "
-                                  "nhỏ hết cỡ, tự xoay ngang cho khớp, rồi mới cho đặt trụ."))
+        left.addWidget(hint_label("Khi ghi một trận, góc chuẩn được chụp tự động lúc vào trận. Mỗi ván sau, bước Chuẩn hoá "
+                                  "camera đưa góc nhìn về đúng ảnh này: ép góc dọc, thu nhỏ hết cỡ, tự xoay ngang cho "
+                                  "khớp, rồi mới cho đặt trụ. Trụ nằm ngoài khung hình thì macro tự đi bộ tới gần."))
         row = QHBoxLayout()
         row.addWidget(button("Căn camera và lưu góc chuẩn", self.calibrate_camera))
         row.addWidget(button("Lấy từ macro cùng map", self.reuse_camera,
@@ -321,6 +349,8 @@ class MainWindow(QMainWindow):
             row.addWidget(QLabel(label))
             row.addWidget(widget)
         self.intro = QCheckBox("Chạy phần vào trận")
+        self.intro.setToolTip("Chỉ cần cho macro chỉ có phím và chuột. Macro ghi từ một trận TDX thì tự nhìn màn hình để\n"
+                              "biết đang ở sảnh hay đã vào trận.")
         self.background = QCheckBox("Chạy ngầm (thử nghiệm)")
         self.background.setToolTip("Gửi thao tác thẳng vào cửa sổ, không chiếm chuột.\n"
                                    "Roblox thường bỏ qua kiểu thao tác này, hãy thử với macro ngắn trước.")
@@ -344,10 +374,10 @@ class MainWindow(QMainWindow):
     def warn(self, text):
         QMessageBox.warning(self, APP, text)
 
-    def confirm(self, text, yes):
+    def confirm(self, text, yes, no="Huỷ"):
         box = QMessageBox(QMessageBox.Question, APP, text, parent=self)
         ok = box.addButton(yes, QMessageBox.AcceptRole)
-        box.addButton("Huỷ", QMessageBox.RejectRole)
+        box.addButton(no, QMessageBox.RejectRole)
         box.exec()
         return box.clickedButton() is ok
 
@@ -357,7 +387,7 @@ class MainWindow(QMainWindow):
 
     @property
     def busy(self):
-        return self.player is not None or bool(self.listener and self.listener.recording)
+        return self.player is not None or self.recording is not None
 
     # ================================================================ thư viện
     def reload_library(self, select: Path | None = None):
@@ -440,17 +470,16 @@ class MainWindow(QMainWindow):
                 self.camera_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def _update_enabled(self):
-        busy, has = self.busy, self.macro is not None
-        recording = bool(self.listener and self.listener.recording)
+        busy, has, recording = self.busy, self.macro is not None, self.recording is not None
         self.tabs.setEnabled(has and not busy)
         self.list.setEnabled(not busy)
-        for b in (self.btn_new, self.btn_import, self.btn_settings, self.btn_update):
+        for b in (self.btn_new, self.btn_import, self.btn_settings, self.btn_report, self.btn_update):
             b.setEnabled(not busy)
         self.btn_export.setEnabled(has and not busy)
         self.btn_delete.setEnabled(self.list.count() > 0 and not busy)
         for w in (self.loops, self.speed, self.extra, self.intro, self.background):
             w.setEnabled(not busy)
-        self.btn_record.setEnabled(has and self.player is None)
+        self.btn_record.setEnabled(self.player is None)
         self.btn_run.setEnabled(has and not recording)
         for b, active, on, off in ((self.btn_record, recording, "Dừng ghi (F9)", "Ghi (F9)"),
                                    (self.btn_run, self.player is not None, "Dừng (F10)", "Chạy (F10)")):
@@ -554,11 +583,11 @@ class MainWindow(QMainWindow):
         return self.section.currentData()
 
     def refresh_steps(self, select=None):
-        steps = self.macro[self.section_key] if self.macro else []
+        steps = self.live if self.live is not None else self.macro[self.section_key] if self.macro else []
         self.table.setUpdatesEnabled(False)
         self.table.setRowCount(len(steps))
         for r, s in enumerate(steps):
-            cells = (str(r + 1), f"{s['delay']:g}", model.STEP_TYPES[s["type"]].label, model.describe(s), s["note"])
+            cells = (str(r + 1), model.when(s), model.STEP_TYPES[s["type"]].label, model.describe(s), s["note"])
             for c, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 if not s["enabled"]:
@@ -566,6 +595,8 @@ class MainWindow(QMainWindow):
                     font = item.font()
                     font.setStrikeOut(True)
                     item.setFont(font)
+                elif c == 4 and text.startswith(REVIEW):
+                    item.setForeground(QColor("#f0a63a"))
                 elif c in (0, 4):
                     item.setForeground(QColor("#8d97a5"))
                 self.table.setItem(r, c, item)
@@ -808,6 +839,23 @@ class MainWindow(QMainWindow):
             if self.listener:
                 self.listener.backend = self.game
 
+    def pack_report(self):
+        if not report.sessions():
+            self.log("Chưa có lần chạy hay ghi nào để gói.")
+            return
+        if not self.confirm("Gói này gồm nhật ký, macro và ảnh chụp cửa sổ Roblox của 3 lần chạy/ghi gần nhất. Ảnh có thể "
+                            "thấy tên người chơi và khung chat, nên chỉ gửi cho người tin được.\n\nLink server riêng và "
+                            "tên tác giả không nằm trong gói.", "Chọn chỗ lưu"):
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Lưu gói báo lỗi", time.strftime("TDXMacro-loi-%Y%m%d-%H%M.zip"),
+                                              "Zip (*.zip)")
+        if path:
+            try:
+                count = report.pack(Path(path), self.settings)
+                self.log(f"Đã gói {count} lần gần nhất vào {path}")
+            except OSError as e:
+                self.warn(f"Không lưu được file.\n{e}")
+
     # ================================================================ ghi
     def start_listener(self):
         if self.game.available:
@@ -819,57 +867,147 @@ class MainWindow(QMainWindow):
     def _on_hotkey(self, name):
         if QApplication.activeModalWidget():
             return
-        if name == "f9" and self.btn_record.isEnabled():
+        if name == "f10" and self.recording:
+            self.recording.undo()
+        elif name == "f9" and self.btn_record.isEnabled():
             self.toggle_record()
         elif name == "f10" and self.btn_run.isEnabled():
             self.toggle_run()
+
+    def _watch(self, kind, emit, look):
+        """Hàm nhận sự kiện từ luồng chạy/ghi: chép vào hộp đen rồi chuyển về giao diện."""
+        try:
+            box = report.BlackBox(kind, self.macro)
+        except OSError as e:
+            self.log(f"Không ghi được nhật ký: {e}")
+            box = None
+        self.box = box
+
+        def on_event(what, value):
+            if box:
+                try:
+                    box.event(what, value, look())
+                except (OSError, ValueError, cv2.error):    # hỏng nhật ký thì vẫn phải chơi tiếp
+                    pass
+            emit(what, value)
+        return on_event
 
     def toggle_record(self):
         if not self.listener:
             self.warn("Chỉ ghi được trên Windows.")
             return
-        if self.listener.recording:
-            self._finish_record()
+        if self.recording:
+            self.recording.stop()
+            self.status.setText("Đang dừng ghi…")
             return
         if not self.game.find():
             self.warn("Không tìm thấy cửa sổ Roblox. Hãy mở game trước.")
             return
+        if not self.macro:
+            self.reload_library(self.library.add(model.new_macro(author=self.settings["author"])))
         self.game.ref = (self.macro["window"]["width"], self.macro["window"]["height"])
         if not self.game.align():
             self.log("Không đưa được cửa sổ về kích thước chuẩn. Nếu đang toàn màn hình, nhấn F11 để thoát.")
         self.game.activate()
-        self.listener.begin()
-        self.recording_since = time.monotonic()
-        self._timer.start()
-        self._recording_status()
+        recording = Recording(copy.deepcopy(self.macro), self.game, dict(self.settings), self.listener)
+        recording.notify = self._watch("ghi", self.bridge.recording.emit, lambda: recording.img)
+        rows = self.selected()
+        self._insert_at = rows[-1] + 1 if rows else None
+        self.recording, self.live, self.recording_since = recording, [], time.monotonic()
+        self.refresh_steps()
         self._update_enabled()
+        self.status.setText("Đang ghi")
+        self.strip.follow(self.game)
+        self.strip.say("F9 dừng ghi, F10 bỏ thao tác vừa rồi")
+        recording.start()
 
-    def _recording_status(self):
-        seconds = int(time.monotonic() - self.recording_since)
-        self.status.setText(f"Đang ghi {seconds // 60:02}:{seconds % 60:02}, "
-                            f"{len(self.listener.events)} sự kiện. Nhấn F9 để dừng.")
+    def _on_recording(self, kind, value):
+        if not self.recording:
+            return
+        if kind in ("log", "odd"):
+            self.log(value)
+            self.strip.say(value)
+        elif kind == "steps":
+            self.live = value
+            self.refresh_steps()
+            self.table.scrollToBottom()
+        elif kind == "ready":
+            QApplication.beep()
+            self.log("Camera xong, chơi thôi! Cứ chơi như bình thường: đi lại, zoom, xoay camera đều được.")
+            self.strip.say("Chơi thôi!")
+        elif kind == "view":
+            seconds = int(time.monotonic() - self.recording_since)
+            text = f"Đang ghi {seconds // 60:02}:{seconds % 60:02}  |  {view_text(*value)}"
+            self.status.setText(f"{text}  |  {len(self.live)} bước. F9 để dừng, F10 để bỏ bước vừa rồi.")
+            self.strip.follow(self.game)
+            self.strip.state(text)
+        elif kind == "finished":
+            self._finish_record(value)
 
-    def _finish_record(self):
-        self._timer.stop()
-        steps = self.listener.finish()
-        self._update_enabled()
+    def _finish_record(self, error):
+        recording, self.recording, self.live = self.recording, None, None
+        self.strip.hide()
+        QApplication.alert(self)
         self.status.setText("Sẵn sàng")
+        self._update_enabled()
+        if error:
+            self.log(f"Lỗi khi ghi: {error}")
+        before, during = recording.result()
+        if recording.matched:
+            self._keep_match(recording, before, during)
+        else:
+            self._keep_plain(before if self.section_key == "intro" else recording.session.learner.plain())
+        if self.box:
+            self.box.save("recorded.json", self.macro)
+            self.box.close()
+
+    def _keep_match(self, recording, before, during):
+        """Đưa trận vừa ghi vào macro."""
+        if not during and not before:
+            self.refresh_steps()
+            self.log("Chưa thấy thao tác nào trong trận.")
+            return
+
+        def edit(m):
+            if recording.camera and during:
+                m["camera"].update(recording.camera)
+            if before:
+                m["intro"] = before
+                m["meta"]["map"] = m["meta"]["map"] or next((s["text"].title() for s in before if s["type"] == "pick_map"), "")
+            if during:
+                m["steps"] = during
+                m["rebuild"]["enabled"] = True
+        old = [s for s in self.macro["steps"] if s["type"] != "camera"]
+        if during and old and not self.confirm(
+                f"{recording.summary(during)}\n\nMacro “{self.macro['meta']['name']}” đang có sẵn {len(old)} bước. "
+                "Thay bằng trận vừa ghi, hay lưu trận vừa ghi thành một macro mới?", "Thay bước cũ", "Lưu macro mới"):
+            fresh = copy.deepcopy(self.macro)
+            edit(fresh)
+            self.reload_library(self.library.add(model.clean_macro(fresh)))
+        else:
+            self.change(edit)
+        self.section.setCurrentIndex(0 if during else 1)
+        self._refresh_all()
+        if before:
+            self.log(f"Phần vào trận: {len(before)} bước.")
+        if during:
+            self.log(recording.summary(during))
+            self.log("Nhấn F10 để macro chơi lại. Đứng ở sảnh, ở màn bỏ phiếu hay đã vào trận đều được, macro tự biết.")
+
+    def _keep_plain(self, steps):
+        """Không thấy trận TDX nào: chèn thao tác thô vào phần đang xem."""
+        self.refresh_steps()
         if not steps:
             self.log("Không ghi được thao tác nào trong cửa sổ Roblox.")
             return
-        rows = self.selected()
-        at = rows[-1] + 1 if rows else self.table.rowCount()
-        added = list(range(at, at + len(steps)))
-        self.change_steps(lambda s: s.__setitem__(slice(at, at), steps), added)
+        at = self.table.rowCount() if self._insert_at is None else self._insert_at
+        self.change_steps(lambda s: s.__setitem__(slice(at, at), steps), list(range(at, at + len(steps))))
         self.log(f"Đã ghi {len(steps)} bước.")
-        if self.section_key == "intro":  # ở sảnh mọi click đều là bấm nút
-            self.convert_clicks()
-        else:
-            self.log("Có đặt trụ: Khác → Gộp thao tác để bật kiểm chứng và xây lại. "
-                     "Có bấm nút: chọn các bước đó rồi Khác → Đổi click thành Click hình ảnh.")
-        if any(s["type"] == "drag" and s["button"] == "right" for s in steps):
-            self.log("Có thao tác xoay camera bằng chuột phải, phát lại thường bị lệch. "
-                     "Nên xoay bằng phím mũi tên trái/phải.")
+        if self.section_key == "steps":
+            self.log("Không nhận ra trận TDX nào trên màn hình nên chỉ ghi được phím và chuột. Nếu lúc đó đang trong trận, "
+                     "hãy bấm “Gói báo lỗi” để tìm nguyên nhân.")
+            if any(s["type"] == "drag" and s["button"] == "right" for s in steps):
+                self.log("Có thao tác xoay camera bằng chuột phải, phát lại thường bị lệch.")
 
     # ================================================================ chạy
     def toggle_run(self):
@@ -895,15 +1033,16 @@ class MainWindow(QMainWindow):
             self.section.setCurrentIndex(0)
             start = (self.selected() or [0])[0]
         options = Options(1 if from_selected else self.loops.value(), self.speed.value(), self.extra.value(),
-                          self.intro.isChecked() and not from_selected, start)
+                          self.intro.isChecked() and not from_selected, start_index=start)
         self._start(copy.deepcopy(self.macro), options, self.background.isChecked())
 
     def _start(self, macro, options, background, then=None):
         """then: hàm gọi khi chạy xong không lỗi."""
         game = backend.create(self.settings["window_title"], background)
-        self.player = Player(macro, game, dict(self.settings), options, self.bridge.player.emit)
+        self.player = player = Player(macro, game, dict(self.settings), options)
+        player._notify = self._watch("chay", self.bridge.player.emit, lambda: player.last_img)
         self._then = then
-        self._run_state = {"loop": 1, "step": "", "wave": None, "money": None, "latency": None}
+        self._run_state = {"loop": 1, "step": "", "wave": None, "money": None, "latency": None, "view": None}
         self.log("Bắt đầu chạy.")
         self.status.setText("Đang chạy")
         self._update_enabled()
@@ -928,8 +1067,12 @@ class MainWindow(QMainWindow):
     def _on_player(self, kind, value):
         if kind == "log":
             self.log(value)
+            self.strip.say(value)
             return
         if kind == "finished":
+            self.strip.hide()
+            if self.box:
+                self.box.close()
             stopped = self.player._stop_event.is_set()
             then, player = self._then, self.player
             self._then = self.player = None
@@ -950,13 +1093,20 @@ class MainWindow(QMainWindow):
             return
         s, total = self._run_state, self.loops.value()
         text = f"Vòng {s['loop']}/{total or '∞'}, {s['step']}"
+        if s["view"]:
+            text += f"  |  {view_text(*s['view'])}"
         if s["wave"] is not None:
             text += f"  |  wave {s['wave']}"
         if s["money"] is not None:
             text += f"  |  tiền {s['money']:,}"
         if s["latency"]:
             text += f"  |  phản hồi {s['latency']:.1f}s"
+        won, lost = self.player.results["win"], self.player.results["lose"]
+        if won or lost:
+            text += f"  |  {won} thắng, {lost} thua"
         self.status.setText(text)
+        self.strip.follow(self.player.game)
+        self.strip.state(text)
 
     # ================================================================ cập nhật
     def check_update(self, manual=False):
@@ -1020,9 +1170,10 @@ class MainWindow(QMainWindow):
         job.start()
 
     def closeEvent(self, event):
-        if self.player:
-            self.player.stop()
-            self.player.join(3)
+        for thread in filter(None, (self.player, self.recording)):
+            thread.stop()
+            thread.join(3)
+        self.strip.close()
         if self.listener:
             self.listener.stop()
         for job in self.findChildren(Job):

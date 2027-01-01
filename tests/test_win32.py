@@ -12,7 +12,7 @@ if sys.platform != "win32":
 from ctypes import wintypes as w
 
 from tdxmacro import updater, win32
-from tdxmacro.win32 import Win32Backend, gdi32, kernel32, user32
+from tdxmacro.win32 import Win32Backend, gdi32, user32
 
 TITLE = "TDX Macro Test Window"
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
@@ -154,7 +154,7 @@ def test_background_messages(window):
 
 
 def test_listener_records(window):
-    from tdxmacro.recorder import InputListener
+    from tdxmacro.recorder import InputListener, build_steps
     hotkeys = []
     listener = InputListener(window, hotkeys.append)
     listener.start()
@@ -170,11 +170,37 @@ def test_listener_records(window):
     window._send_key(win32.VK["f9"], 0, 0)
     window._send_key(win32.VK["f9"], 0, 2)
     time.sleep(0.3)
-    steps = listener.finish()
+    listener.end()
+    events, shots = listener.take()
+    steps = build_steps(events)
     listener.stop()
+    assert [img.shape for img in shots.values()] == [(720, 1280, 3)]    # mỗi cú bấm chuột trái kèm một khung hình
     assert [s["type"] for s in steps] == ["key", "click"]
     assert steps[0]["key"] == "2" and (steps[1]["x"], steps[1]["y"]) == (310, 220)
     assert hotkeys == ["f9"]
+
+
+def test_strip_stays_out_of_the_picture(window):
+    """Dải chữ nằm trên thanh tiêu đề của game: người chơi thấy, còn ảnh chụp để macro nhìn thì không dính."""
+    from PySide6.QtWidgets import QApplication
+
+    from tdxmacro.ui.strip import Strip
+    app = QApplication.instance() or QApplication([])
+    if app.platformName() != "windows":
+        pytest.skip("Qt đang chạy không có màn hình")
+    assert window.activate() and window.align()
+    time.sleep(0.3)
+    before, strip = window.capture(), Strip()
+    strip.follow(window)
+    strip.state("Wave 12   0:45")
+    strip.say("Đặt Minigunner #2")
+    for _ in range(10):
+        app.processEvents()
+        time.sleep(0.03)
+    spot, ratio = strip.geometry(), strip.devicePixelRatioF()
+    assert strip.isVisible() and spot.top() >= 0 and (spot.top() + spot.height()) * ratio <= window.client()[1]
+    assert window.capture() == before and window.is_foreground()
+    strip.close()
 
 
 def test_swap_running_exe(tmp_path):

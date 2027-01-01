@@ -19,4 +19,5 @@ jobs:
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: pip install -r requirements-dev.txt
-      - run: python -m pytest -q
+      - run: python -m pytest -q tests/test_win32.py     # dùng chuột và cửa sổ thật nên phải chạy một mình
+      - run: python -m pytest -q -n auto --ignore=tests/test_win32.py

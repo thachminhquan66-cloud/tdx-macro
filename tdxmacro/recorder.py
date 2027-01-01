@@ -5,25 +5,26 @@ import math
 import threading
 import time
 
-from . import vision
 from .backend import frame
 from .model import KEYS, new_step
 
 DRAG_DISTANCE = 8
 
 
-def build_steps(events: list[tuple], snaps: dict | None = None) -> list[dict]:
-    """Ghép cặp nhấn/nhả thành bước.
+def build_steps(events: list[tuple], snaps: dict | None = None, times=False) -> list:
+    """Ghép cặp nhấn/nhả thành bước. times=True: trả về [(lúc bắt đầu, lúc kết thúc, bước)].
 
-    snaps: ảnh quanh chỗ click theo thời điểm nhấn. Sự kiện: (t, "key", tên, nhấn?) | (t, "mouse", x, y, nút, nhấn?) | (t, "scroll", x, y, nấc)
+    snaps: ảnh quanh chỗ click theo thời điểm nhấn.
+    Sự kiện: (t, "key", tên, nhấn?) | (t, "mouse", x, y, nút, nhấn?) | (t, "scroll", x, y, nấc)
     """
-    steps, prev_end = [], events[0][0] if events else 0
+    steps, spans, prev_end = [], [], events[0][0] if events else 0
     held: dict = {}    # phím đang đè được ghi dạng key_down
     consumed = set()   # chỉ số sự kiện nhả đã gộp vào bước nhấn
 
     def emit(kind, start, end, **values):
         nonlocal prev_end
         steps.append(new_step(kind, delay=round(max(0.0, start - prev_end), 3), **values))
+        spans.append((start, end))
         prev_end = max(prev_end, end)
 
     def release_of(i):
@@ -75,7 +76,7 @@ def build_steps(events: list[tuple], snaps: dict | None = None) -> list[dict]:
                 emit("key_up", t, t, key=name)
     for name in held:  # dừng ghi khi phím còn đang đè
         emit("key_up", prev_end, prev_end, key=name)
-    return steps
+    return [(*span, step) for span, step in zip(spans, steps)] if times else steps
 
 
 class InputListener:
@@ -84,10 +85,12 @@ class InputListener:
     def __init__(self, backend, on_hotkey):
         self.backend, self.on_hotkey = backend, on_hotkey
         self.recording = False
-        self.events: list[tuple] = []
-        self._snaps: dict = {}
+        self._events: list[tuple] = []
+        self._shots: dict = {}          # lúc bấm chuột trái -> khung hình ngay trước cú bấm
+        self._busy = math.inf           # lúc của cú bấm đang chụp hình dở
         self._lock = threading.Lock()
         self._down: set = set()
+        self._typing = False            # đang gõ chat
         self._keyboard = self._mouse = None
 
     def start(self):
@@ -105,20 +108,27 @@ class InputListener:
     def begin(self):
         from pynput import mouse
         with self._lock:
-            self.events, self._down, self._snaps = [], set(), {}
-        self.recording = True
+            self._events, self._down, self._shots, self._busy = [], set(), {}, math.inf
+        self._typing, self.recording = False, True
         self._mouse = mouse.Listener(on_click=self._click, on_scroll=self._scroll)
         self._mouse.daemon = True
         self._mouse.start()
 
-    def finish(self) -> list[dict]:
+    def end(self):
         self.recording = False
         if self._mouse:
             self._mouse.stop()
             self._mouse = None
+
+    def take(self, before=math.inf) -> tuple[list, dict]:
+        """Lấy ra (sự kiện, khung hình lúc bấm chuột trái) đã xảy ra tới thời điểm `before`."""
         with self._lock:
-            snaps = {t: vision.encode_photo(img, 90) for t, img in self._snaps.items() if not vision.is_flat(img)}
-            return build_steps(self.events, snaps)
+            before = min(before, self._busy - 1e-6)     # cú bấm chưa kịp có hình thì để lần sau
+            events = [e for e in self._events if e[0] <= before]
+            self._events = self._events[len(events):]
+            shots = {t: img for t, img in self._shots.items() if t <= before}
+            self._shots = {t: img for t, img in self._shots.items() if t > before}
+        return events, shots
 
     @staticmethod
     def _name(key):
@@ -129,11 +139,21 @@ class InputListener:
             return getattr(key, "name", None) or getattr(key, "char", None)
         return VK_NAMES.get(vk)
 
-    def _add(self, *event):
-        now = time.perf_counter()
+    def _add(self, *event, shoot=False):
         with self._lock:
-            self.events.append((now, *event))
-        return now
+            now = time.perf_counter()
+            self._events.append((now, *event))
+            if shoot:
+                self._busy = now
+        if shoot:
+            img = None
+            try:
+                img = frame(self.backend)
+            finally:
+                with self._lock:
+                    self._busy = math.inf
+                    if img is not None:
+                        self._shots[now] = img
 
     def _key(self, key, down):
         name = self._name(key)
@@ -142,7 +162,14 @@ class InputListener:
                 self.on_hotkey(name)
             (self._down.add if down else self._down.discard)(name)
             return
-        if not self.recording or name not in KEYS:
+        if not self.recording:
+            return
+        if down and getattr(key, "char", None) == "/" and self.backend.is_foreground():
+            self._typing = True     # "/" mở khung chat của Roblox: chữ gõ sau đó không phải thao tác chơi
+        if down and self._typing:
+            self._typing = name not in ("enter", "esc")
+            return
+        if name not in KEYS:
             return
         if down:
             if name in self._down or not self.backend.is_foreground():
@@ -165,6 +192,7 @@ class InputListener:
             point = self._point(x, y)
             if not point:
                 return
+            self._typing = False
             self._down.add(ident)
             self._last = point
         elif ident in self._down:
@@ -172,12 +200,7 @@ class InputListener:
             point = self._point(x, y) or self._last
         else:
             return
-        at = self._add("mouse", *point, button.name, pressed)
-        if pressed and button.name == "left":
-            img = frame(self.backend)
-            if img is not None:
-                x, y = point
-                self._snaps[at] = img[max(0, y - 20):y + 20, max(0, x - 48):x + 48].copy()
+        self._add("mouse", *point, button.name, pressed, shoot=pressed and button.name == "left")
 
     def _scroll(self, x, y, dx, dy):
         point = self._point(x, y) if self.recording else None

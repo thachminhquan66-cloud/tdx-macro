@@ -36,6 +36,7 @@ QCheckBox::indicator, QListWidget::indicator { width: 13px; height: 13px; border
 QCheckBox::indicator:checked, QListWidget::indicator:checked { background: #f0a63a; border-color: #f0a63a; }
 QCheckBox::indicator:focus { border-color: #ffd591; }
 QCheckBox:disabled { color: #626c7a; }
+QLabel#strip { background: #14171c; color: #f0a63a; border: 1px solid #343c49; border-radius: 4px; padding: 0 8px; }
 QToolTip { background: #262c36; color: #e3e7ec; border: 1px solid #343c49; }
 """
 

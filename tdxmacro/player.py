@@ -13,9 +13,10 @@ from collections import deque
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse
 
-from . import vision
+from . import hud, vision
 from .backend import frame
 from .camera import Calibrator
+from .smart import MatchOver, Smart
 
 
 class Stop(Exception):
@@ -90,7 +91,7 @@ def launch_uri(place_id: str, server_link: str = "") -> str:
     return f"roblox://placeId={place_id}{suffix}"
 
 
-class Player(threading.Thread):
+class Player(threading.Thread, Smart):
     RECONNECT_CHECK = 20.0
     MAX_RECONNECTS = 5
     SCALE_SWEEP = 3.0
@@ -103,6 +104,7 @@ class Player(threading.Thread):
         self._stop_event = threading.Event()
         self.clock = clock or Clock(self._stop_event)
         self.error = ""
+        self.last_img = None    # khung hình gần nhất, để chép vào hộp đen
         self.snapshot: dict = {}
         self.towers: dict[str, dict] = {}
         self._held_keys: list = []
@@ -116,7 +118,11 @@ class Player(threading.Thread):
         self._reconnecting = False
         self.latency = 0.0       # thời gian game phản hồi, đo từ các lần kiểm chứng
         self.camera = Calibrator(self)
+        self.eyes = hud.Reader(self.clock.now)
         self._misses = 0         # số thao tác trụ hụt liên tiếp
+        self.timed = any(s["wave"] for s in macro["steps"])     # macro đi theo wave và đồng hồ của trận
+        self.results = {"win": 0, "lose": 0, "end": 0}
+        self._forget_match()
 
     # ---------------------------------------------------------------- điều khiển
     def stop(self):
@@ -153,17 +159,31 @@ class Player(threading.Thread):
             self._reset_match()
             started = self.clock.now()
             try:
-                if need_intro:
+                if self.timed:
+                    self._join()
+                elif need_intro:
                     self._run_steps("intro", 0)
-                    need_intro = False
+                need_intro = False
                 self._run_steps("steps", first)
-                if not self.macro["steps"]:
-                    self.log("Macro chỉ có tác vụ nền: chạy tới khi bấm dừng.")
+                if self.timed:
+                    self.log("Đã làm xong các bước, đang canh trận tới lúc kết thúc.")
+                if self.timed or not self.macro["steps"]:
+                    if not self.timed:
+                        self.log("Macro chỉ có tác vụ nền: chạy tới khi bấm dừng.")
                     while True:
-                        self._sleep(3600, tick=True)
+                        if self.timed:
+                            self._see()
+                        self._sleep(.5, tick=True)
                 failures = 0
             except NextLoop:
                 self.log("Chuyển sang vòng mới.")
+            except MatchOver as e:
+                self._release_all()
+                failures = 0
+                self._finish_match(e.scene)
+                if self.opt.loops == 0 or loop < self.opt.loops:
+                    self._leave_match(e.scene)
+                    need_intro = True
             except Disconnected as e:
                 # Chơi được lâu rồi mới rớt mạng thì không tính là lỗi liên tiếp.
                 failures = 1 if self.clock.now() - started > 600 else failures + 1
@@ -178,6 +198,30 @@ class Player(threading.Thread):
                 continue  # làm lại vòng đang dở
             loop, first = loop + 1, 0
 
+    def _finish_match(self, scene):
+        self.results[scene.kind] += 1
+        text = {"win": "THẮNG", "lose": "THUA"}.get(scene.kind, "đã kết thúc")
+        self.log(f"Trận {text}, tới wave {self.track.wave}. Tổng: {self.results['win']} thắng, "
+                 f"{self.results['lose']} thua.")
+        self._notify("result", scene.kind)
+
+    def _leave_match(self, scene):
+        """Hết trận mà còn vòng: về sảnh để phần “Vào trận” mở trận mới."""
+        if not any(s["enabled"] for s in self.macro["intro"]):
+            raise Stop("hết trận. Muốn tự chơi trận tiếp theo thì hãy ghi thêm phần “Vào trận” (từ sảnh tới lúc "
+                       "trận bắt đầu)")
+        end = self.clock.now() + 60
+        while self.clock.now() < end:       # nút về sảnh hiện ra sau dòng chữ thắng/thua vài giây
+            if "lobby" in scene.buttons:
+                self._click(*scene.buttons["lobby"])
+                self._sleep(3)
+            self._sleep(1)
+            scene = hud.read_scene(self._frame())
+            if not scene.ended:
+                self._sleep(5)
+                return
+        self.log("Không thấy nút về sảnh, vẫn thử làm tiếp phần “Vào trận”.")
+
     def _prepare(self):
         if not self.game.find():
             raise Stop("không tìm thấy cửa sổ Roblox, hãy mở game trước")
@@ -185,13 +229,11 @@ class Player(threading.Thread):
         if not self.game.align():
             self.log("Cảnh báo: không đưa được cửa sổ về đúng kích thước (có thể đang toàn màn "
                      "hình F11). Toạ độ sẽ được co giãn theo tỉ lệ.")
-        if not self.macro["detect"]["money_region"] and any(
-                s["type"] == "upgrade" and s["enabled"] and s["verify"] for s in self.macro["steps"]):
-            self.log("Chưa chọn vùng đọc tiền nên không kiểm chứng được các bước nâng cấp.")
 
     def _reset_match(self):
         self.towers, self._debt, self._misses = {}, 0.0, 0
-        self.camera.ran, self.camera.resets, self.camera.pose, self.camera.live = False, 0, None, None
+        self._forget_match()
+        self.camera.forget()
         now = self.clock.now()
         self._tasks = [dict(t) for t in self.macro["tasks"]]
         self._due = {i: now + t["interval"] for i, t in enumerate(self._tasks)}
@@ -233,7 +275,13 @@ class Player(threading.Thread):
         if self._repairing:
             return
         cfg = self.macro["rebuild"]
-        if cfg["enabled"] and self._is_due("rebuild", cfg["interval"]):
+        if cfg["enabled"] and self._lost:
+            self._repairing = True
+            try:
+                self._find_lost()
+            finally:
+                self._repairing = False
+        elif cfg["enabled"] and self._have is None and self._is_due("rebuild", cfg["interval"]):
             self._check_towers(cfg)
         self._repair_next()
 
@@ -317,6 +365,7 @@ class Player(threading.Thread):
             img = frame(self.game)
         if img is None:
             raise Stop("không chụp được cửa sổ Roblox")
+        self.last_img = img
         return img
 
     # ---------------------------------------------------------------- nhận diện
@@ -349,23 +398,22 @@ class Player(threading.Thread):
             if hits >= confirm:
                 return value
             if timeout and self.clock.now() - start >= timeout:
-                self.log(f"Quá giờ khi chờ {what}.")
-                if on_timeout == "stop":
-                    raise Stop(f"quá giờ khi chờ {what}")
-                if on_timeout == "next_loop":
-                    raise NextLoop()
+                self._give_up(on_timeout, what)
                 return None
             self._sleep(every, tick=True)
 
+    def _give_up(self, on_timeout, what):
+        self.log(f"Quá giờ khi chờ {what}.")
+        if on_timeout == "stop":
+            raise Stop(f"quá giờ khi chờ {what}")
+        if on_timeout == "next_loop":
+            raise NextLoop()
+
     def _wait_number(self, kind, target, timeout, on_timeout):
-        region = self.macro["detect"][f"{kind}_region"]
-        parse = vision.parse_wave if kind == "wave" else vision.parse_money
         label = f"wave {target}" if kind == "wave" else f"đủ {target:,} tiền"
-        if not region:
-            raise Stop(f"chưa chọn vùng đọc {'wave' if kind == 'wave' else 'tiền'}")
 
         def check():
-            value = self._read_number(kind, parse)
+            value = self._money() if kind == "money" else self._look_wave()
             return value if value is not None and value >= target else None
 
         # Cần hai lần đọc liên tiếp để một lần OCR sai không làm macro chạy sớm.
@@ -377,7 +425,16 @@ class Player(threading.Thread):
         return value
 
     def _money(self):
-        return self._read_number("money", vision.parse_money)
+        if self.macro["detect"]["money_region"]:
+            return self._read_number("money", vision.parse_money)
+        return self._see().cash
+
+    def _look_wave(self):
+        """Wave hiện tại: theo vùng người dùng tự khoanh nếu có, không thì đọc HUD."""
+        if self.macro["detect"]["wave_region"]:
+            return self._read_number("wave", vision.parse_wave)
+        self._see()
+        return self.track.wave or None
 
     def _wait_cost(self, cost):
         if cost:
@@ -393,6 +450,9 @@ class Player(threading.Thread):
             if not step["enabled"]:
                 continue
             self._notify("step", (section, index))
+            if step["wave"] and section == "steps":
+                self._wait_due(step)
+                self._debt = 0.0
             delay = step["delay"] / self.opt.speed + self.opt.extra_delay
             used = min(delay, self._debt)
             self._debt -= used
@@ -456,22 +516,28 @@ class Player(threading.Thread):
             return spot if still else None
 
         spot = self._wait_until(steady, s["timeout"], s["on_timeout"], "hình ảnh", every=0.3)
+        if spot:
+            self._click_button(spot, s["verify"] and (lambda: self._find_image(s)), self._patience)
+
+    def _click_button(self, spot, still, patience):
+        """Bấm nút. still(): chỗ của nút nếu nó vẫn y như chưa được bấm, None nếu đã nhận; bỏ trống = bấm đúng một lần."""
         for attempt in range(1 + self.settings["retries"]):
-            if not spot:
-                return
             if attempt:
                 self.log(f"Nút chưa nhận click, bấm lại lần {attempt}.")
             self._click(*spot)
-            if not s["verify"]:
+            if not still:
                 return
             self._sleep(0.1)
             self.game.move(self.game.ref[0] // 2, 5)  # tránh hiệu ứng hover làm nút đổi hình
-            end = self.clock.now() + self._patience
-            while spot and self.clock.now() < end:
+            end, gone = self.clock.now() + max(patience, self._patience), 0
+            while self.clock.now() < end:
                 self._sleep(0.15)
-                spot = self._find_image(s)
-        if spot:
-            self.log("Đã bấm nhiều lần nhưng nút vẫn còn, chạy tiếp.")
+                now = still()
+                gone = 0 if now else gone + 1
+                if gone == 2:       # một lần không thấy có thể chỉ là đọc hụt
+                    return
+                spot = now or spot
+        self.log("Đã bấm nhiều lần nhưng nút vẫn còn, chạy tiếp.")
 
     def _do_camera(self, s):
         if self.game.background:
@@ -482,7 +548,7 @@ class Player(threading.Thread):
         if self.camera.run():
             return
         if s["on_fail"] == "stop":
-            raise Stop("camera không về được góc chuẩn")
+            raise Stop("camera không về được góc chuẩn" + (", có thể đang ở map khác" if self.timed else ""))
         if s["on_fail"] == "next_loop":
             raise NextLoop()
 
@@ -505,8 +571,6 @@ class Player(threading.Thread):
 
     def _watch_money(self, cost):
         """MoneyWatch đã có mốc ban đầu, hoặc None nếu không đọc được tiền."""
-        if not self.macro["detect"]["money_region"]:
-            return None
         watch = MoneyWatch(cost)
         for _ in range(8):
             watch.feed(self._money())
@@ -537,8 +601,8 @@ class Player(threading.Thread):
     # ---------------------------------------------------------------- trụ
     # alive: đã có trên bản đồ. upgrades: cấp đã nâng. todo: cấp còn nợ, làm khi rảnh, giữ đúng thứ tự.
     def _tower(self, step):
-        return {"step": step, "empty": None, "placed": None, "alive": True, "price": step["cost"],
-                "upgrades": [], "todo": [], "missing": 0, "retry_at": 0.0, "backoff": 5.0}
+        return {"step": step, "empty": None, "placed": None, "alive": True, "price": step["cost"], "name": "",
+                "levels": [0, 0], "upgrades": [], "todo": [], "missing": 0, "retry_at": 0.0, "backoff": 5.0}
 
     def _spot(self, tower):
         """Vị trí trụ trên màn hình lúc này, đã bù phần camera lệch so với góc chuẩn."""
@@ -594,7 +658,11 @@ class Player(threading.Thread):
         tower["backoff"] = min(tower["backoff"] * 2, 60)
 
     def _do_place(self, s):
-        self._wait_cost(s["cost"])
+        if s["tower"] in self.towers and self.towers[s["tower"]]["alive"]:
+            self.log(f"{s['tower']} vẫn còn, khỏi đặt lại.")    # lúc ghi nó bị phá, lần này thì không
+            return
+        if not self._hud():
+            self._wait_cost(s["cost"])
         start = self.clock.now()
         tower = self.towers[s["tower"]] = self._tower(s)
         done = self._place(tower, self.settings["retries"])
@@ -610,6 +678,12 @@ class Player(threading.Thread):
         s = tower["step"]
         tower["alive"] = True
         self.camera.guard()
+        if s["verify"] and self._hud():
+            tower["alive"] = self._place_seen(tower, retries)
+            return tower["alive"]
+        if self._reach(tower) is None:
+            tower["alive"] = False
+            return False
         if not s["verify"] and not self.macro["rebuild"]["enabled"]:
             self._press(s["key"])
             self._sleep(0.15)
@@ -669,10 +743,10 @@ class Player(threading.Thread):
         return self._panel_open(self._patience)
 
     def _do_upgrade(self, s):
-        for _ in range(s["times"]):
-            item = {"path": s["path"], "cost": s["cost"], "verify": s["verify"]}
+        for _ in range(1 if s["level"] else s["times"]):
+            item = {"path": s["path"], "level": s["level"], "cost": s["cost"], "verify": s["verify"]}
             tower = self._get_tower(s["tower"])
-            if tower["alive"] and not tower["todo"]:
+            if tower["alive"] and not tower["todo"] and not self._hud():
                 self._wait_cost(s["cost"])
             # Xét lại sau khi chờ tiền: trụ có thể vừa bị phá.
             if not tower["alive"] or tower["todo"]:
@@ -691,6 +765,10 @@ class Player(threading.Thread):
     def _upgrade(self, tower, item, retries) -> bool:
         name = tower["step"]["tower"]
         self.camera.guard()
+        if item["verify"] and self._hud():
+            return self._upgrade_seen(tower, item, retries)
+        if self._reach(tower) is None:
+            return False
         watch = self._watch_money(item["cost"]) if item["verify"] else None
         for attempt in range(1 + (retries if item["verify"] else 0)):
             spent = 0
@@ -736,13 +814,19 @@ class Player(threading.Thread):
 
     def _do_ability(self, s):
         tower = self._get_tower(s["tower"])
-        if tower["alive"]:
+        if tower["alive"] and self._hud():
+            if not self._ability_seen(tower, s):
+                self.log(f"{s['tower']}: chưa dùng được kỹ năng.")
+        elif tower["alive"]:
             self._tower_key(tower, "key_ability")
             self._clear_view()
 
     def _do_sell(self, s):
         tower = self._get_tower(s["tower"])
-        if tower["alive"]:
+        if tower["alive"] and self._hud():
+            if not self._sell_seen(tower):
+                self.log(f"{s['tower']}: chưa bán được.")
+        elif tower["alive"]:
             self._tower_key(tower, "key_sell")
         del self.towers[s["tower"]]  # đã bán thì không xây lại nữa
 
@@ -780,7 +864,7 @@ class Player(threading.Thread):
                 return
 
     def _affordable(self, tower, cost) -> bool:
-        if cost and self.macro["detect"]["money_region"] and (self._money() or 0) < cost:
+        if cost and (self._money() or 0) < cost and (self._have is not None or self.macro["detect"]["money_region"]):
             tower["retry_at"] = self.clock.now() + 2
             return False
         return True

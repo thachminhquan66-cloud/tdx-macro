@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 FORMAT = "tdx-macro"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2      # 2: bước có điều kiện wave/giờ, nâng tới cấp, chế độ ngắm, skip, click chữ, chọn map và độ khó
 MAX_STEPS = 20000
 MAX_IMAGE_B64 = 3_000_000
 MAX_FILE_BYTES = 50_000_000
@@ -59,13 +59,20 @@ FAIL_CHOICES = (("later", "Chạy tiếp, tự thử lại khi rảnh"), ("skip"
                 ("next_loop", "Sang vòng lặp mới"), ("stop", "Dừng macro"))
 PATHS = (("top", "Nhánh trên"), ("bottom", "Nhánh dưới"))
 
+# Chế độ ngắm của trụ, đúng thứ tự khi bấm phím đổi trong game.
+MODES = ("FIRST", "LAST", "STRONGEST", "WEAKEST", "CLOSEST", "FARTHEST", "RANDOM")
+ABILITIES = ("g", "h", "j", "x")     # phím của các nút kỹ năng bên phải bảng trụ
+
 _X = Field("x", "X", "coord")
 _Y = Field("y", "Y", "coord")
+# Chỗ trên bản đồ tính theo góc camera chuẩn, nên có thể nằm ngoài khung hình khi người chơi đã đi chỗ khác.
+_MAP_X = Field("x", "X", "coord", lo=-20000, hi=20000)
+_MAP_Y = Field("y", "Y", "coord", lo=-20000, hi=20000)
 
 
-def _wait_fields(timeout: float) -> tuple:
+def _wait_fields(timeout: float, then="continue") -> tuple:
     return (Field("timeout", "Chờ tối đa (giây, 0 = mãi mãi)", "float", timeout, 0, 86400),
-            Field("on_timeout", "Khi quá giờ", "choice", "continue", choices=TIMEOUT_CHOICES))
+            Field("on_timeout", "Khi quá giờ", "choice", then, choices=TIMEOUT_CHOICES))
 
 
 _IMAGE = (
@@ -75,7 +82,7 @@ _IMAGE = (
 )
 _ON_FAIL = Field("on_fail", "Nếu thử lại vẫn hụt", "choice", "later", choices=FAIL_CHOICES)
 _COST = Field("cost", "Chờ đủ tiền (0 = không chờ)", "int", 0, 0, 10**9,
-              hint="Cần chọn vùng đọc tiền ở tab Nhận diện")
+              hint="Macro tự đọc tiền trên màn hình")
 
 STEP_TYPES: dict[str, Spec] = {
     "click": Spec("Click chuột", (
@@ -107,22 +114,46 @@ STEP_TYPES: dict[str, Spec] = {
               hint="Cách căn và ảnh chuẩn nằm ở tab Camera"),)),
     "place": Spec("Đặt trụ", (
         Field("tower", "Tên trụ", "tower", "Trụ 1"), Field("key", "Phím ô trụ", "key", "1"),
-        _X, _Y, _COST,
+        _MAP_X, _MAP_Y, Field("rotate", "Xoay trụ trước khi đặt (số lần bấm R)", "int", 0, 0, 100), _COST,
         Field("verify", "Kiểm chứng đã đặt được, thử lại nếu hụt", "bool", True), _ON_FAIL)),
     "upgrade": Spec("Nâng cấp trụ", (
         Field("tower", "Tên trụ", "tower", "Trụ 1"),
         Field("path", "Nhánh", "choice", "top", choices=PATHS),
+        Field("level", "Nâng tới cấp (0 = tính theo số lần)", "int", 0, 0, 5,
+              hint="Macro nhìn bảng trụ để biết đang ở cấp mấy, nên không bao giờ nâng thừa"),
         Field("times", "Số lần", "int", 1, 1, 20), _COST,
-        Field("verify", "Kiểm chứng đã nâng được, thử lại nếu hụt", "bool", True,
-              hint="Dựa vào số tiền bị trừ, cần chọn vùng đọc tiền ở tab Nhận diện"), _ON_FAIL)),
-    "ability": Spec("Dùng kỹ năng trụ", (Field("tower", "Tên trụ", "tower", "Trụ 1"),)),
+        Field("verify", "Kiểm chứng đã nâng được, thử lại nếu hụt", "bool", True), _ON_FAIL)),
+    "target": Spec("Đổi chế độ ngắm", (
+        Field("tower", "Tên trụ", "tower", "Trụ 1"),
+        Field("mode", "Chế độ", "choice", "FIRST", choices=tuple((m, m.capitalize()) for m in MODES)))),
+    "ability": Spec("Dùng kỹ năng trụ", (
+        Field("tower", "Tên trụ", "tower", "Trụ 1"),
+        Field("which", "Phím kỹ năng", "choice", "g", choices=tuple((k, k.upper()) for k in ABILITIES)),
+        Field("aim", "Kỹ năng cần chọn chỗ", "bool", False), _MAP_X, _MAP_Y)),
     "sell": Spec("Bán trụ", (Field("tower", "Tên trụ", "tower", "Trụ 1"),)),
+    "skip": Spec("Bấm Skip Wave", (
+        Field("timeout", "Chờ hộp skip tối đa (giây)", "float", 20, 0, 600),)),
+    "click_text": Spec("Click nút có chữ", (
+        Field("text", "Chữ trên nút", "str", "", hint="Không phân biệt hoa thường. Ví dụ: PLAY, BEGIN, READY"),
+        _X, _Y,
+        Field("verify", "Bấm lại nếu nút chưa nhận", "bool", False,
+              hint="Nút đã nhận khi nó biến mất hoặc số phiếu trên nút tăng lên")) + _wait_fields(60)),
+    "pick_map": Spec("Chọn map", (
+        Field("text", "Tên map", "str", "", hint="Lượt này không có map đó thì macro bấm CHANGE MAPS để đổi lượt"),
+        _X, _Y) + _wait_fields(120, "stop")),
+    "pick_mode": Spec("Chọn độ khó", (
+        Field("image", "Hình trên thẻ độ khó", "image", ""),
+        Field("x", "X so với nút BEGIN", "int", 0, -2000, 2000, hint="Dùng khi không nhận ra hình trên thẻ"),
+        Field("y", "Y so với nút BEGIN", "int", 0, -2000, 2000)) + _wait_fields(120, "stop")),
     "task": Spec("Bật/tắt tác vụ nền", (
         Field("name", "Tên tác vụ", "str", ""), Field("on", "Bật", "bool", True))),
 }
 
 COMMON_FIELDS = (
     Field("delay", "Chờ trước bước này (giây)", "float", 0.2, 0, 86400),
+    Field("wave", "Chỉ làm từ wave (0 = không xét)", "int", 0, 0, 100000),
+    Field("left", "Khi wave còn (giây, -1 = ngay đầu wave)", "int", -1, -1, 100000,
+          hint="Theo đồng hồ đếm ngược trong game"),
     Field("note", "Ghi chú", "str", ""),
     Field("enabled", "Kích hoạt bước này", "bool", True),
 )
@@ -141,7 +172,7 @@ TASK_TYPES: dict[str, Spec] = {
     "image": Spec("Tự click khi thấy hình", _TASK_COMMON + _IMAGE),
 }
 
-WAIT_TYPES = {"wait_wave", "wait_money", "wait_image", "click_image"}
+TOWER_STEPS = {"place", "upgrade", "target", "ability", "sell"}
 DIFFICULTIES = ("Easy", "Intermediate", "Elite", "Expert", "Endless")
 
 
@@ -349,17 +380,15 @@ def problems(macro: dict) -> list[str]:
         if not s["enabled"]:
             continue
         at, kind = f"{where} #{i}", s["type"]
-        if kind == "wait_wave" and not macro["detect"]["wave_region"]:
-            out.append(f"{at}: chưa chọn vùng đọc wave")
-        if (kind == "wait_money" or s.get("cost")) and not macro["detect"]["money_region"]:
-            out.append(f"{at}: chưa chọn vùng đọc tiền")
-        if kind in ("wait_image", "click_image") and not s["image"]:
+        if kind in ("click_text", "pick_map") and not s["text"]:
+            out.append(f"{at}: chưa nhập {'tên map' if kind == 'pick_map' else 'chữ trên nút'}")
+        if kind in ("wait_image", "click_image", "pick_mode") and not s["image"]:
             out.append(f"{at}: chưa có ảnh mẫu")
         if kind == "task" and s["name"] not in task_names:
             out.append(f"{at}: không có tác vụ tên “{s['name']}”")
         if kind == "place":
             towers.add(s["tower"])
-        elif kind in ("upgrade", "ability", "sell") and s["tower"] not in towers:
+        elif kind in TOWER_STEPS and s["tower"] not in towers:
             out.append(f"{at}: “{s['tower']}” chưa được đặt ở bước nào trước đó")
     for t in macro["tasks"]:
         if t["type"] == "image" and not t["image"]:
@@ -397,23 +426,38 @@ def describe(s: dict) -> str:
         return f"wave ≥ {s['value']}"
     if k == "wait_money":
         return f"tiền ≥ {s['value']:,}"
-    if k in ("wait_image", "click_image", "image"):
-        return "có ảnh mẫu" if s["image"] else "CHƯA CÓ ẢNH"
+    if k in ("wait_image", "click_image", "pick_mode", "image"):
+        return ("theo hình trên thẻ" if k == "pick_mode" else "có ảnh mẫu") if s["image"] else "CHƯA CÓ ẢNH"
     cost = f", khi đủ {s['cost']:,}" if s.get("cost") else ""
     if k == "camera":
         return "về góc chuẩn rồi mới chạy tiếp"
     if k == "place":
         return f"{s['tower']}: phím {s['key'].upper()} tại ({s['x']}, {s['y']}){cost}"
     if k == "upgrade":
-        return f"{s['tower']}: {_choice(PATHS, s['path']).lower()} ×{s['times']}{cost}"
-    if k in ("ability", "sell"):
+        how = f"→ cấp {s['level']}" if s["level"] else f"×{s['times']}"
+        return f"{s['tower']}: {_choice(PATHS, s['path']).lower()} {how}{cost}"
+    if k == "target":
+        return f"{s['tower']}: {_choice(STEP_TYPES[k].fields[1].choices, s['mode'])}"
+    if k == "ability":
+        aim = f", nhắm ({s['x']}, {s['y']})" if s["aim"] else ""
+        return f"{s['tower']}: {s['which'].upper()}{aim}"
+    if k == "sell":
         return s["tower"]
+    if k in ("click_text", "pick_map"):
+        return f"“{s['text']}”"
     if k == "task":
         return f"{'Bật' if s['on'] else 'Tắt'} “{s['name']}”"
     if k == "spam":
         parts = [f"{len(s['points'])} điểm"] if s["points"] else []
         return " + ".join(parts + ([f"phím {s['keys'].upper()}"] if s["keys"] else []))
     return ""
+
+
+def when(s: dict) -> str:
+    """Lúc thực hiện bước: theo wave và đồng hồ của game, hoặc theo thời gian chờ."""
+    if not s["wave"]:
+        return f"sau {s['delay']:g}s"
+    return f"W{s['wave']}" + (f"  {s['left'] // 60}:{s['left'] % 60:02}" if s["left"] >= 0 else "")
 
 
 def tower_names(steps: list[dict]) -> list[str]:
