@@ -1,0 +1,278 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "File bản đồ của TDX Macro",
+  "description": "Kế hoạch đặt trụ của một map. Giải thích đầy đủ: docs/waypoints.md",
+  "type": "object",
+  "required": ["waypoints"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {"description": "Để trình soạn thảo gợi ý tên mục và báo lỗi khi sửa tay", "type": "string"},
+    "format": {"description": "Loại file", "const": "tdx-map"},
+    "version": {"description": "Phiên bản định dạng", "const": 1},
+    "map_id": {"description": "Tên ngắn không dấu cách, chỉ để phân biệt các file", "type": "string"},
+    "map_name": {"description": "Tên map đúng như trên bảng bỏ phiếu trong game", "type": "string", "examples": ["Oil Field"]},
+    "difficulty": {
+      "description": "Độ khó đúng như trên thẻ trong game",
+      "type": "string",
+      "examples": ["Easy", "Intermediate", "Elite", "Expert", "Nightmare", "Endless"]
+    },
+    "author": {"description": "Người soạn", "type": "string"},
+    "reference_camera": {"$ref": "#/definitions/reference_camera"},
+    "compass_origin": {"$ref": "#/definitions/compass_origin"},
+    "loadout": {"description": "Bộ trụ mang theo", "type": "array", "maxItems": 6, "items": {"$ref": "#/definitions/loadout"}},
+    "waypoints": {"description": "Các chỗ đặt trụ", "type": "array", "items": {"$ref": "#/definitions/waypoints"}},
+    "images": {"$ref": "#/definitions/images"}
+  },
+  "definitions": {
+    "reference_camera": {
+      "description": "Camera lúc chụp ảnh bản đồ",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "yaw_deg": {
+          "description": "Hướng của phía trên ảnh. Chỉ để ghi chú: lúc chơi macro tự đo hướng camera bằng hình",
+          "type": "number",
+          "minimum": -360,
+          "maximum": 360,
+          "default": 0
+        },
+        "pitch_deg": {
+          "description": "Góc dọc. Roblox chỉ cho tới 80 độ và macro luôn kéo tới đó",
+          "type": "number",
+          "minimum": -90,
+          "maximum": 90,
+          "default": 80
+        },
+        "zoom_level": {
+          "description": "Số nấc phóng to lại, tính từ lúc đã thu nhỏ hết cỡ",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50,
+          "default": 0
+        },
+        "top_down_locked": {
+          "description": "true: macro tự kéo camera nhìn từ trên xuống. false: giữ nguyên góc dọc và zoom",
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "compass_origin": {
+      "description": "La bàn đặt trên ảnh bản đồ: mốc để tính hướng và khoảng cách",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "u": {
+          "description": "Tâm la bàn, tính từ mép trái ảnh",
+          "type": "number",
+          "minimum": -5,
+          "maximum": 6,
+          "default": 0.5
+        },
+        "v": {
+          "description": "Tâm la bàn, tính từ mép trên ảnh",
+          "type": "number",
+          "minimum": -5,
+          "maximum": 6,
+          "default": 0.5
+        },
+        "north_offset_deg": {
+          "description": "Hướng Bắc lệch bao nhiêu độ so với phía trên ảnh, theo chiều kim đồng hồ. 90 = hướng Bắc nằm bên phải ảnh",
+          "type": "number",
+          "minimum": -360,
+          "maximum": 360,
+          "default": 0
+        }
+      }
+    },
+    "loadout": {
+      "description": "Một ô trụ mang theo",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slot", "tower_name"],
+      "properties": {
+        "slot": {"description": "Ô trụ, cũng là phím để cầm trụ đó", "type": "integer", "minimum": 1, "maximum": 6},
+        "tower_name": {"description": "Tên trụ", "type": "string", "examples": ["Scout"]},
+        "cost": {
+          "description": "Giá đặt. Bỏ trống hoặc 0 thì macro đọc giá dưới ô trụ lúc chơi",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        }
+      }
+    },
+    "waypoints": {
+      "description": "Một chỗ đặt trụ",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tower_name"],
+      "properties": {
+        "id": {
+          "description": "Tên của trụ này, kiểu “Scout #1”. Tên khác kiểu đó thì app đặt lại khi nhập file",
+          "type": "string"
+        },
+        "order": {
+          "description": "Thứ tự trong hàng đợi, dùng chung với order của các lần nâng cấp. Bỏ trống thì theo thứ tự trong file",
+          "type": "number",
+          "minimum": -1000000,
+          "maximum": 1000000
+        },
+        "tower_name": {"description": "Loại trụ, trùng với một tên trong loadout", "type": "string"},
+        "compass_dir": {
+          "description": "Nhãn hướng nhìn từ tâm la bàn. Chỉ để người đọc dễ hình dung, vị trí lấy theo uv",
+          "enum": ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+        },
+        "uv": {
+          "description": "Vị trí trên ảnh bản đồ. Viết {u, v} hoặc [u, v]",
+          "anyOf": [
+            {"$ref": "#/definitions/uv"},
+            {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}
+          ]
+        },
+        "polar_from_origin": {"$ref": "#/definitions/polar_from_origin"},
+        "when": {"allOf": [{"$ref": "#/definitions/when"}], "description": "Chỉ đặt khi đã tới lúc này"},
+        "upgrade_target": {
+          "description": "Cấp cần nâng. Viết gọn {top: 3, bottom: 1}: nâng ngay sau khi đặt, hoặc danh sách từng lần nâng có thứ tự và điều kiện riêng",
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "top": {"description": "Cấp cần đạt của nhánh trên", "type": "integer", "minimum": 0, "maximum": 5},
+                "bottom": {"description": "Cấp cần đạt của nhánh dưới", "type": "integer", "minimum": 0, "maximum": 5}
+              }
+            },
+            {"type": "array", "items": {"$ref": "#/definitions/upgrade_target"}}
+          ]
+        },
+        "target_mode": {
+          "description": "Chế độ ngắm, chỉnh ngay sau khi đặt",
+          "enum": ["FIRST", "LAST", "STRONGEST", "WEAKEST", "CLOSEST", "FARTHEST", "RANDOM"]
+        },
+        "rotate": {
+          "description": "Số lần bấm R để xoay trụ trước khi đặt",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 0
+        },
+        "offset_px": {"$ref": "#/definitions/offset_px"},
+        "height": {
+          "description": "Độ cao chỗ đặt so với mặt đất, chỉ cần khi trụ trên đồi bị lệch. 0.05 = cao bằng 5% khoảng cách từ camera tới nhân vật",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.5,
+          "default": 0
+        },
+        "retry_policy": {"$ref": "#/definitions/retry_policy"},
+        "note": {"description": "Ghi chú", "type": "string"}
+      },
+      "anyOf": [{"required": ["uv"]}, {"required": ["polar_from_origin"]}]
+    },
+    "uv": {
+      "description": "u = x / chiều rộng ảnh, v = y / chiều cao ảnh, gốc ở góc trên trái. Ngoài khoảng 0 tới 1 là ngoài ảnh: macro đi bộ tới gần rồi mới đặt",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["u", "v"],
+      "properties": {
+        "u": {"description": "Từ trái sang", "type": "number", "minimum": -15, "maximum": 15},
+        "v": {"description": "Từ trên xuống", "type": "number", "minimum": -15, "maximum": 15}
+      }
+    },
+    "polar_from_origin": {
+      "description": "Vị trí tính từ tâm la bàn, dùng khi không có uv",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bearing_deg", "distance_uv"],
+      "properties": {
+        "bearing_deg": {
+          "description": "Góc từ hướng Bắc, theo chiều kim đồng hồ",
+          "type": "number",
+          "minimum": -360,
+          "maximum": 360
+        },
+        "distance_uv": {"description": "Khoảng cách, 1 = chiều cao ảnh", "type": "number", "minimum": 0, "maximum": 10}
+      }
+    },
+    "when": {
+      "description": "Điều kiện để làm một bước. Có nhiều điều kiện thì chờ đủ cả",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "wave": {"description": "Từ wave này", "type": "integer", "minimum": 0, "maximum": 100000},
+        "time_left_s": {
+          "description": "Khi đồng hồ của wave còn chừng này: số giây, hoặc viết kiểu \"0:45\". Cần có wave đi kèm",
+          "type": ["number", "string"],
+          "minimum": -1,
+          "maximum": 100000,
+          "pattern": "^\\d+:\\d\\d$"
+        },
+        "cash": {
+          "description": "Khi đã có chừng này tiền. Giá trụ và giá nâng cấp thì macro tự chờ sẵn, không cần ghi",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        }
+      }
+    },
+    "upgrade_target": {
+      "description": "Một lần nâng cấp",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "order": {
+          "description": "Thứ tự trong hàng đợi. Bỏ trống thì nâng ngay sau khi đặt",
+          "type": "number",
+          "minimum": -1000000,
+          "maximum": 1000000
+        },
+        "path": {"description": "Nhánh trên hoặc nhánh dưới", "enum": ["top", "bottom"], "default": "top"},
+        "level": {"description": "Nâng tới cấp này", "type": "integer", "minimum": 1, "maximum": 5, "default": 1},
+        "when": {"allOf": [{"$ref": "#/definitions/when"}], "description": "Chỉ nâng khi đã tới lúc này"},
+        "cost": {
+          "description": "Chờ có chừng này tiền mới mở bảng trụ. Bỏ trống thì macro đọc giá trên bảng",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        }
+      }
+    },
+    "offset_px": {
+      "description": "Nhích thêm trên màn hình, tính bằng pixel của ảnh 1280x720",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dx": {"description": "Sang phải", "type": "integer", "minimum": -200, "maximum": 200, "default": 0},
+        "dy": {"description": "Xuống dưới", "type": "integer", "minimum": -200, "maximum": 200, "default": 0}
+      }
+    },
+    "retry_policy": {
+      "description": "Làm gì khi đặt hụt",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_retries": {
+          "description": "Số lần thử lại, mỗi cú nhích ra xung quanh cũng tính là một lần. null: theo Cài đặt",
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 20
+        },
+        "retry_delay_ms": {"description": "Nghỉ trước mỗi lần thử lại", "type": "number", "minimum": 0, "maximum": 60000, "default": 0},
+        "fallback_action": {
+          "description": "Khi hết lượt thử. later: làm việc khác, rảnh thì quay lại thử. skip: bỏ trụ này. recalibrate_camera: căn lại camera rồi thử thêm một lượt. next_loop: bỏ trận này, sang vòng mới. abort: dừng macro",
+          "enum": ["later", "skip", "recalibrate_camera", "next_loop", "abort"],
+          "default": "later"
+        }
+      }
+    },
+    "images": {
+      "description": "Ảnh bản đồ, app tự ghi. Xoá mục này thì file nhẹ hơn nhưng người nhận phải tự chụp map",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reference": {"description": "Ảnh bản đồ, base64", "type": "string"},
+        "ui_mask": {"description": "Phần HUD trên ảnh đó, base64", "type": "string"}
+      }
+    }
+  }
+}

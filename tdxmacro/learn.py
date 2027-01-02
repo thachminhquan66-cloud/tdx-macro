@@ -170,6 +170,7 @@ class Learner:
         self.reader, self.locator = reader, locator
         self.say = say or (lambda text, odd=False: None)
         self.track = Tracker()
+        self.stretch = 1.0                      # khung hình đang bị bóp ngang bao nhiêu lần (backend.stretch)
         self.ready = False                      # đã vào trận; trước đó mọi cú click đều là bấm nút
         self.opened = -math.inf                 # lúc bắt đầu đặt trụ được
         self.paths = {settings["key_upgrade_top"]: "top", settings["key_upgrade_bottom"]: "bottom"}
@@ -532,7 +533,7 @@ class Learner:
         img = self.shots.get(at)
         if img is None:
             img = self.img
-        pose = None if img is None else self.locator.measure(img, self.view.panel and self.view.panel.rect)
+        pose = None if img is None else self.locator.measure(img, self.view.panel and self.view.panel.rect, self.stretch)
         return (x, y, False) if pose is None else (*pose.unmap(x, y), True)
 
     def _icons(self) -> dict:
@@ -820,6 +821,7 @@ class Session:
         if img is None:     # đang ở cửa sổ khác: không có gì để nhìn
             learner.raw += events
             return True
+        learner.stretch = self.backend.stretch
         view = self.reader.read(img)
         if view.visible:
             self._shown, self.scene = now, hud.Scene()
@@ -832,8 +834,8 @@ class Session:
             still = now > self._moving and self._last is not None and motion(self._last, img) < STILL
             if now - self._located > (3 if still else .15):
                 self._located, self._last = now, img
-                learner.locator.measure(img, view.panel and view.panel.rect)
-        messages = self.reader.messages(img) if now - self._acted < 1.5 and view.visible else set()
+                learner.locator.measure(img, view.panel and view.panel.rect, learner.stretch)
+        messages = set(self.reader.messages(img)) if now - self._acted < 1.5 and view.visible else set()
         learner.update(now, view, messages, events, img)
         if not learner.ready and hud.match_open(view, learner.track.wave, img):
             learner.open(now)

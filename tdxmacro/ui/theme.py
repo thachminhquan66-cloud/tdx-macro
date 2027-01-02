@@ -4,12 +4,13 @@ QMainWindow, QDialog, QMessageBox { background: #14171c; }
 QWidget { color: #e3e7ec; }
 QLabel[role="hint"] { color: #8d97a5; font-size: 9pt; }
 QLabel[role="title"] { font-size: 15pt; font-weight: 600; }
-QLabel#preview { background: #0f1216; border: 1px solid #262c36; border-radius: 5px; color: #8d97a5; }
 QFrame#side, QFrame#bar { background: #1a1e25; border: none; }
 QPushButton, QToolButton { background: #262c36; border: 1px solid #343c49; border-radius: 5px; padding: 6px 12px; }
 QPushButton:hover, QToolButton:hover { background: #2f3743; }
 QPushButton:focus, QToolButton:focus { border-color: #f0a63a; }
 QPushButton:disabled, QToolButton:disabled { color: #626c7a; background: #1d222a; }
+QPushButton#slot { text-align: left; padding: 5px 7px; font-size: 9pt; }
+QPushButton#slot:checked { background: #3a3222; color: #ffd591; }
 QPushButton#run { background: #f0a63a; color: #1b1407; border-color: #f0a63a; font-weight: 600; }
 QPushButton#run:hover { background: #ffb950; }
 QPushButton#run:disabled { background: #54431f; color: #a08b62; border-color: #54431f; }

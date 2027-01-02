@@ -1,10 +1,12 @@
 import math
 from functools import lru_cache
 
+import cv2
+import numpy as np
 import pytest
 
 from fake_game import MONEY, FakeCamera, FakeClock
-from tdxmacro import model, storage
+from tdxmacro import compass, model, storage
 from tdxmacro.camera import View, ui_mask
 from tdxmacro.backend import frame
 from tdxmacro.model import new_step
@@ -59,6 +61,94 @@ def test_tower_lands_on_same_map_spot(tmp_path, setup):
     p.run()
     assert p.error == "" and len(game.towers) == 1, p.logs
     assert off(game) <= 6, p.logs
+
+
+class OddWindow(FakeCamera):
+    """Cửa sổ không phải 16:9: game thấy thêm hoặc mất bớt hai bên, rồi frame() ép hình về cỡ chuẩn."""
+    client = (1280, 720)
+
+    def matrix(self):
+        squeeze = 1280 / 720 / (self.client[0] / self.client[1])
+        return np.array([[squeeze, 0, 640 * (1 - squeeze)], [0, 1, 0], [0, 0, 1]]) @ super().matrix()
+
+    def capture(self):
+        w, h, data = super().capture()
+        return *self.client, cv2.resize(np.frombuffer(data, np.uint8).reshape(h, w, 4), self.client).tobytes()
+
+
+@pytest.mark.parametrize("client", [(1280, 800), (1720, 720)], ids=["16:10", "21:9"])
+def test_other_window_shapes(tmp_path, client):
+    """Ảnh chuẩn 16:9 vẫn dùng được khi người chơi để toàn màn hình trên laptop 16:10 hay màn hình siêu rộng."""
+    game = OddWindow(FakeClock(), yaw=25.0, stand=(830, 780))
+    game.client = client
+    p = player(game, [CAMERA, PLACE], tmp_path, saved()[0])
+    p.run()
+    assert p.error == "" and len(game.towers) == 1 and off(game) <= 6, p.logs
+
+
+def test_picture_from_an_odd_window_is_saved_in_the_right_shape(tmp_path):
+    game = OddWindow(FakeClock())
+    game.client = (1280, 800)
+    p = player(game, [], tmp_path)
+    p._prepare()
+    shot = p.camera.snapshot()
+    again = FakeCamera(FakeClock(), yaw=-30.0)
+    p = player(again, [CAMERA, PLACE], tmp_path, shot)
+    p.run()
+    assert p.error == "" and off(again) <= 6, p.logs
+
+
+def test_picture_of_an_angle_the_user_chose(tmp_path):
+    """Góc dọc và zoom để “Giữ nguyên”: tách HUD xong phải trả camera về đúng chỗ cũ."""
+    game = FakeCamera(FakeClock(), yaw=20.0, pitch=50, dist=70)
+    p = player(game, [], tmp_path, {"pitch": "none", "zoom": "none"})
+    p._prepare()
+    shot = p.camera.snapshot()
+    assert (round(game.yaw), game.pitch, game.dist) == (20, 50, 70) and shot["reference"] and shot["ui_mask"]
+
+
+@pytest.mark.parametrize("yaw, stand", [(0.0, (830, 820)), (40.0, (800, 800)), (-120.0, (840, 830))])
+def test_picture_without_a_ui_mask(tmp_path, yaw, stand):
+    """Ảnh bản đồ mở từ file không cho biết đâu là HUD. HUD luôn nằm yên nên nếu không tự tách ra, phép đo sẽ tin là camera
+    chưa hề lệch."""
+    game = FakeCamera(FakeClock(), yaw=yaw, stand=stand)
+    p = player(game, [CAMERA, PLACE], tmp_path, {**saved()[0], "ui_mask": ""})
+    p.run()
+    assert p.error == "" and off(game) <= 6, p.logs
+
+
+@pytest.mark.parametrize("client", [(1280, 720), (1920, 1200), (1720, 720)], ids=["16:9", "16:10", "21:9"])
+def test_the_documented_formula_is_what_the_app_does(tmp_path, client):
+    """compass.to_click (4 bước trong docs/waypoints.md) cho đúng chỗ mà ứng dụng click, kể cả khi có bù độ cao và nhích thêm."""
+    game = OddWindow(FakeClock(), yaw=-35.0, stand=(840, 770))
+    game.client = client
+    p = player(game, [CAMERA], tmp_path, saved()[0])
+    p.run()
+    pose, rect, same = p.camera.pose, compass.ClientRect(300, 40, *client), 0
+    for u, v in [(i / 8, j / 8) for i in range(-1, 10) for j in range(-1, 10)]:
+        click = compass.to_click(u, v, rect, pose.matrix, (3, -5), .04, pose.reference)
+        x, y = p.camera.spot(u * 1280, v * 720, .04, (3, -5))
+        if click.slip == 0:
+            same += 1
+            assert p.camera.visible(x, y)
+            assert math.dist(click.client, (x * client[0] / 1280, y * client[1] / 720)) <= 1.5
+        assert click.ok or not p.camera.visible(x, y)
+    assert p.error == "" and same > 30
+
+
+@pytest.mark.parametrize("height", [.04, .1])
+def test_tower_on_a_hill(tmp_path, height):
+    """Chỗ đặt nằm trên cao mà nhân vật đứng lệch: bù độ cao thì trúng, không bù thì lệch. Ống kính tự đo ra."""
+    def hill(game):     # chỗ hiện ra trên màn hình của điểm cao hơn mặt đất
+        up = np.array([0, -math.cos(math.radians(game.pitch)), -math.sin(math.radians(game.pitch))]) * height * 900
+        v = game.matrix() @ (600, 700, 1) + np.array([[900.0, 0, 640], [0, 900, 360], [0, 0, 1]]) @ up
+        return v[0] / v[2], v[1] / v[2]
+    x, y = map(round, hill(FakeCamera(FakeClock(), pitch=80, dist=100)))
+    game = FakeCamera(FakeClock(), yaw=20.0, stand=(900, 850))
+    p = player(game, [CAMERA], tmp_path, saved()[0])
+    p.run()
+    plain, fixed = (math.dist(p.camera.spot(x, y, h), hill(game)) for h in (0, height))
+    assert p.error == "" and plain > 100 * height and fixed < 2, p.logs
 
 
 def test_wrong_map_stops_before_any_click(tmp_path):

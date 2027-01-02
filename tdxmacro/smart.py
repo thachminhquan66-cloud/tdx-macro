@@ -86,20 +86,23 @@ class Smart:
             self._sleep(every)
 
     def _wait_due(self, step):
-        """Chờ tới đúng lúc trong trận mà người ghi đã làm bước này. Trễ rồi thì làm ngay."""
+        """Chờ tới đúng lúc trong trận để làm bước này: đúng wave, đúng giờ, rồi đủ tiền. Trễ rồi thì làm ngay."""
         def check():
             wave = self._look_wave() or 0
             if wave != step["wave"]:
                 return True if wave > step["wave"] else None
             left = self.track.left(self.clock.now())
             return True if step["left"] < 0 or left is not None and left <= step["left"] else None
-        self._wait_until(check, 0, "continue", f"wave {step['wave']}", every=.2)
+        if step["wave"]:
+            self._wait_until(check, 0, "continue", f"wave {step['wave']}", every=.2)
+        while not self._wait_cash(step["cash"], 5):
+            self._see()
 
     def _wait_cash(self, need, limit) -> bool:
         """Chờ đủ tiền, tối đa `limit` giây; False nếu hết giờ mà vẫn thiếu. Không đọc được tiền thì coi như đủ."""
         start, blind = self.clock.now(), 0
         while need and self.clock.now() - start < limit:
-            cash = self._see().cash
+            cash = self._money()
             blind = blind + 1 if cash is None else 0
             if blind >= 8 or cash is not None and cash >= need:
                 return True
@@ -126,7 +129,7 @@ class Smart:
 
     def _is_it(self, panel, tower) -> bool:
         """Bảng đang mở có đúng là của trụ này không."""
-        name = tower["name"] or _kind(tower["step"]["tower"])
+        name = tower["name"] or model.kind_of(tower["step"]["tower"])
         return not name or not panel.name or alike(panel.name, name) >= .55
 
     def _open_panel(self, tower, aims=AIMS):
@@ -160,9 +163,8 @@ class Smart:
         """Chỗ của trụ trên màn hình, đi lại gần nếu nó đang nằm ngoài khung hình. None nếu không tới được."""
         spot = self._spot(tower)
         if self.camera.pose is not None and not self.camera.visible(*spot):
-            x, y = tower["step"]["x"], tower["step"]["y"]
             self._close_panel()
-            if not self.camera.bring(x, y):
+            if not self.camera.bring(lambda: self._spot(tower)):
                 self.log(f"{tower['step']['tower']} nằm ngoài khung hình và không đi tới gần được.")
                 return None
             spot = self._spot(tower)
@@ -186,7 +188,9 @@ class Smart:
         return key, min(filter(None, (cost, label)), default=0)
 
     def _place_seen(self, tower, retries) -> bool:
-        s, tries, nudges, shift = tower["step"], 0, list(NUDGES), (0, 0)
+        s, tries, shift = tower["step"], 0, (0, 0)
+        counted = s["retries"] >= 0     # người soạn đã định số lần thử: mỗi cú nhích cũng tính là một lần
+        nudges = list(NUDGES[:retries] if counted else NUDGES)
         while tries <= retries:
             spot = self._reach(tower)
             if spot is None:
@@ -211,15 +215,20 @@ class Smart:
                 return True
             if result == "cash" or not result and not enough:   # chưa đủ tiền thì chưa tính là hụt
                 self._sleep(1, tick=True)
-            elif result == "invalid" and nudges:
-                if shift == (0, 0) and self._already(tower):
-                    self.log(f"{s['tower']}: đã có sẵn ở đó.")
-                    return True
-                shift = nudges.pop(0)
+            elif result == "invalid" and shift == (0, 0) and self._already(tower):
+                self.log(f"{s['tower']}: đã có sẵn ở đó.")
+                return True
             else:
-                tries += 1
+                nudge = result == "invalid" and bool(nudges)
+                if nudge:
+                    shift = nudges.pop(0)
+                tries += counted or not nudge
                 if tries <= retries:
-                    self.log(f"{s['tower']}: chưa thấy trụ, đặt lại lần {tries}.")
+                    if not nudge:
+                        self.log(f"{s['tower']}: chưa thấy trụ, đặt lại lần {tries}.")
+                    if s["retry_delay"]:
+                        self._close_panel()     # đừng cầm trụ trên tay lúc tác vụ nền click
+                        self._sleep(s["retry_delay"], tick=True)
         self._close_panel()
         return False
 
@@ -231,9 +240,10 @@ class Smart:
             if have is not None and view.towers is not None and view.towers > have:
                 self._responded(start)
                 return "ok"
-            fresh = self.eyes.messages(self.img) - before if self.clock.now() - start > .15 else set()
+            fresh = self.eyes.messages(self.img) - before if self.clock.now() - start > .15 else ()
             return next((m for m in ("cash", "invalid", "limit") if m in fresh), None)
-        return self._until(check, self._patience) or ""
+        # Thông báo của cú trước còn nằm đó thì không biết cú này có bị báo lại không: cứ coi là chỗ này không đặt được.
+        return self._until(check, self._patience) or ("invalid" if "invalid" in self.eyes.messages(self.img) else "")
 
     def _settle_in(self, tower):
         """Trụ vừa đặt xong: game tự mở bảng của nó, nhân đó biết tên và giá thật."""
@@ -244,7 +254,7 @@ class Smart:
             return
         self._open = tower
         tower["name"], tower["price"] = panel.name, panel.spent or tower["price"]
-        kind, key = _kind(tower["step"]["tower"]), self._slot(tower["step"])[0]
+        kind, key = model.kind_of(tower["step"]["tower"]), self._slot(tower["step"])[0]
         if kind and panel.name and alike(panel.name, kind) < .5 and "name" + key not in self._warned:
             self._warned.add("name" + key)
             self.log(f"CẢNH BÁO: ô {key} đang là {panel.name.title()}, lúc ghi là {kind}. "
@@ -294,7 +304,7 @@ class Smart:
                 now = view.panel.paths.get(side) if view.panel else None
                 if now and now.level > old:
                     return "ok"
-                fresh = self.eyes.messages(self.img) - before if self.clock.now() - start > .15 else set()
+                fresh = self.eyes.messages(self.img) - before if self.clock.now() - start > .15 else ()
                 return next((m for m in ("cash", "max", "locked") if m in fresh), None)
             result = self._until(check, self._patience)
             if result == "ok":
@@ -338,7 +348,7 @@ class Smart:
             self._press(key)
             if step["aim"]:
                 self._sleep(.25)
-                x, y = self.camera.spot(step["x"], step["y"])
+                x, y = self.camera.nearest(step["x"], step["y"])
                 if panel.covers(x, y):      # bảng trụ đang che mất: lấy chỗ gần nhất còn bấm được
                     x = panel.rect[0] + panel.rect[2] + 12
                 self._click(x, y)
@@ -550,7 +560,11 @@ class Smart:
             if scene.kind != "map":
                 return False
             near = vote_prompt(lines)
-            if alike(near, step["text"]) >= .75:
+            close = alike(near, step["text"])
+            # Chữ trên lời nhắc rất nhỏ nên hay bị đọc sai: giống map cần tìm hơn hẳn mọi bảng khác thì vẫn là nó.
+            others = [alike(near, text) for _, text, _ in lines
+                      if alike(text, step["text"]) < .75 and text.strip().upper() != near]
+            if close >= .75 or close >= .5 and close > max(others, default=0) + .1:
                 self._ready()
                 self._key("e", True)
                 end = self.clock.now() + 2.5
@@ -639,9 +653,3 @@ def _change_maps(lines) -> tuple[int, int] | None:
     spot = _text_spot(lines, {"text": "CHANGE MAPS", "x": 0, "y": 0})
     boards = sum(_letters(text).startswith("VOTES") for _, text, _ in lines)
     return spot if spot and boards >= 2 and _votes(lines, spot)[:1] in ("", "0") else None
-
-
-def _kind(label) -> str:
-    """Loại trụ từ tên trong macro: "Minigunner #2" -> "Minigunner"; tên tự đặt thì không suy ra được."""
-    m = re.fullmatch(r"(.+) #\d+", label)
-    return m[1] if m and not m[1].startswith("Trụ") else ""

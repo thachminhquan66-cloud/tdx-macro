@@ -14,7 +14,9 @@ from dataclasses import dataclass
 from typing import Any
 
 FORMAT = "tdx-macro"
-FORMAT_VERSION = 2      # 2: bước có điều kiện wave/giờ, nâng tới cấp, chế độ ngắm, skip, click chữ, chọn map và độ khó
+# 2: bước có điều kiện wave/giờ, nâng tới cấp, chế độ ngắm, skip, click chữ, chọn map và độ khó
+# 3: soạn trên bản đồ: bộ trụ, la bàn, điều kiện tiền, cách thử lại và phần nhích thêm của từng chỗ đặt trụ
+FORMAT_VERSION = 3
 MAX_STEPS = 20000
 MAX_IMAGE_B64 = 3_000_000
 MAX_FILE_BYTES = 50_000_000
@@ -44,6 +46,7 @@ class Field:
     hi: float = 100000
     choices: tuple = ()  # ((giá trị, nhãn), ...)
     hint: str = ""
+    more: bool = False   # ít khi cần: hộp thoại giấu trong mục “Nâng cao”
 
 
 @dataclass(frozen=True)
@@ -55,8 +58,8 @@ class Spec:
 TIMEOUT_CHOICES = (("continue", "Bỏ qua, chạy tiếp"), ("next_loop", "Sang vòng lặp mới"),
                    ("stop", "Dừng macro"))
 BUTTONS = (("left", "Trái"), ("right", "Phải"), ("middle", "Giữa"))
-FAIL_CHOICES = (("later", "Chạy tiếp, tự thử lại khi rảnh"), ("skip", "Bỏ qua luôn"),
-                ("next_loop", "Sang vòng lặp mới"), ("stop", "Dừng macro"))
+FAIL_CHOICES = (("later", "Chạy tiếp, tự thử lại khi rảnh"), ("camera", "Căn lại camera rồi thử lại"),
+                ("skip", "Bỏ qua luôn"), ("next_loop", "Sang vòng lặp mới"), ("stop", "Dừng macro"))
 PATHS = (("top", "Nhánh trên"), ("bottom", "Nhánh dưới"))
 
 # Chế độ ngắm của trụ, đúng thứ tự khi bấm phím đổi trong game.
@@ -115,7 +118,14 @@ STEP_TYPES: dict[str, Spec] = {
     "place": Spec("Đặt trụ", (
         Field("tower", "Tên trụ", "tower", "Trụ 1"), Field("key", "Phím ô trụ", "key", "1"),
         _MAP_X, _MAP_Y, Field("rotate", "Xoay trụ trước khi đặt (số lần bấm R)", "int", 0, 0, 100), _COST,
-        Field("verify", "Kiểm chứng đã đặt được, thử lại nếu hụt", "bool", True), _ON_FAIL)),
+        Field("verify", "Kiểm chứng đã đặt được, thử lại nếu hụt", "bool", True), _ON_FAIL,
+        Field("retries", "Số lần thử lại (-1 = theo Cài đặt)", "int", -1, -1, 20, more=True),
+        Field("retry_delay", "Nghỉ trước mỗi lần thử lại (giây)", "float", 0, 0, 60, more=True),
+        Field("dx", "Nhích thêm sang phải (pixel)", "int", 0, -200, 200, more=True),
+        Field("dy", "Nhích thêm xuống dưới (pixel)", "int", 0, -200, 200, more=True),
+        Field("height", "Độ cao chỗ đặt (0 = mặt đất)", "float", 0, 0, .5, more=True,
+              hint="Chỉ cần khi trụ trên đồi hay sân thượng bị đặt lệch. 0,05 = cao bằng 5% khoảng cách từ camera "
+                   "tới nhân vật"))),
     "upgrade": Spec("Nâng cấp trụ", (
         Field("tower", "Tên trụ", "tower", "Trụ 1"),
         Field("path", "Nhánh", "choice", "top", choices=PATHS),
@@ -155,6 +165,7 @@ COMMON_FIELDS = (
     Field("wave", "Chỉ làm từ wave (0 = không xét)", "int", 0, 0, 100000),
     Field("left", "Khi wave còn (giây, -1 = ngay đầu wave)", "int", -1, -1, 100000,
           hint="Theo đồng hồ đếm ngược trong game"),
+    Field("cash", "Chỉ làm khi đã có số tiền (0 = không xét)", "int", 0, 0, 10**9),
     Field("note", "Ghi chú", "str", ""),
     Field("enabled", "Kích hoạt bước này", "bool", True),
 )
@@ -174,7 +185,8 @@ TASK_TYPES: dict[str, Spec] = {
 }
 
 TOWER_STEPS = {"place", "upgrade", "target", "ability", "sell"}
-DIFFICULTIES = ("Easy", "Intermediate", "Elite", "Expert", "Endless")
+DIFFICULTIES = ("Easy", "Intermediate", "Elite", "Expert", "Nightmare", "Endless")
+SLOTS = "123456"        # phím của các ô trụ mang theo
 
 
 # ---------------------------------------------------------------- kiểm tra dữ liệu
@@ -303,6 +315,25 @@ def _clean_camera(raw: dict, detect: dict) -> dict:
     return out
 
 
+COMPASS_FIELDS = (      # la bàn trên ảnh bản đồ, xem compass.Compass
+    Field("u", "Tâm, tính từ trái (0 tới 1)", "float", .5, -5, 6),
+    Field("v", "Tâm, tính từ trên (0 tới 1)", "float", .5, -5, 6),
+    Field("north", "Hướng Bắc lệch so với phía trên ảnh (độ)", "float", 0, -360, 360,
+          hint="Theo chiều kim đồng hồ: 90 = hướng Bắc nằm bên phải ảnh"),
+)
+
+
+def _clean_loadout(raw: dict) -> dict:
+    """Bộ trụ mang theo: {phím ô: {name, cost}}, chỉ gồm những ô đã đặt tên."""
+    out = {}
+    for slot in SLOTS:
+        item = raw.get(slot)
+        name = str(item.get("name") or "")[:60].strip() if isinstance(item, dict) else ""
+        if name:
+            out[slot] = {"name": name, "cost": _number(Field("", "Giá trụ", "int", hi=10**9), item.get("cost") or 0, True)}
+    return out
+
+
 def new_macro(name="Macro mới", map_name="", difficulty="", author="") -> dict:
     return clean_macro({"format": FORMAT, "version": FORMAT_VERSION, "meta": {
         "name": name, "map": map_name, "difficulty": difficulty, "author": author}})
@@ -353,6 +384,8 @@ def clean_macro(raw: Any) -> dict:
             "panel_image": clean_value(Field("", "", "image"), detect.get("panel_image") or ""),
             "deselect": clean_value(Field("", "", "points"), [deselect])[0] if deselect else None},
         "camera": _clean_camera(section("camera"), detect),
+        "compass": {f.name: clean_value(f, section("compass").get(f.name, f.default)) for f in COMPASS_FIELDS},
+        "loadout": _clean_loadout(section("loadout")),
         "rebuild": {f.name: clean_value(f, rebuild.get(f.name, f.default)) for f in REBUILD_FIELDS},
         "tasks": items("tasks", "Tác vụ", clean_task),
         "intro": items("intro", "Bước vào trận", clean_step),
@@ -396,6 +429,8 @@ def problems(macro: dict) -> list[str]:
             out.append(f"Tác vụ “{t['name']}”: chưa có ảnh mẫu")
         if t["type"] == "spam" and not t["points"] and not t["keys"]:
             out.append(f"Tác vụ “{t['name']}”: chưa có phím hay điểm click")
+    if macro["loadout"] and towers and not macro["camera"]["reference"] and macro["camera"]["pitch"] != "none":
+        out.append("Chưa có ảnh bản đồ nên không biết camera đang quay hướng nào. Vào trận rồi bấm “Chụp map” ở tab Bản đồ")
     if not macro["steps"] and not any(t["enabled"] for t in macro["tasks"]):
         out.append("Chỉ có phần “Vào trận”, chưa có thao tác nào trong trận. Hãy ghi lại: đợi thấy chữ “Chơi thôi!” rồi mới "
                    "đặt trụ" if macro["intro"] else "Macro chưa có bước hay tác vụ nào đang bật")
@@ -456,14 +491,37 @@ def describe(s: dict) -> str:
 
 
 def when(s: dict) -> str:
-    """Lúc thực hiện bước: theo wave và đồng hồ của game, hoặc theo thời gian chờ."""
-    if not s["wave"]:
-        return f"sau {s['delay']:g}s"
-    return f"W{s['wave']}" + (f"  {s['left'] // 60}:{s['left'] % 60:02}" if s["left"] >= 0 else "")
+    """Lúc thực hiện bước: theo wave, đồng hồ và tiền trong game, hoặc theo thời gian chờ."""
+    parts = []
+    if s["wave"]:
+        parts.append(f"W{s['wave']}" + (f"  {s['left'] // 60}:{s['left'] % 60:02}" if s["left"] >= 0 else ""))
+    if s["cash"]:
+        parts.append(f"có {s['cash']:,}")
+    return ", ".join(parts) or f"sau {s['delay']:g}s"
 
 
 def tower_names(steps: list[dict]) -> list[str]:
     return list(dict.fromkeys(s["tower"] for s in steps if s["type"] == "place"))
+
+
+def kind_of(label: str) -> str:
+    """Loại trụ từ tên trong macro: "Minigunner #2" -> "Minigunner"; tên tự đặt thì không suy ra được nên trả về rỗng."""
+    m = re.fullmatch(r"(.+) #\d+", label)
+    return m[1] if m and not m[1].startswith("Trụ") else ""
+
+
+def slots(macro: dict) -> dict:
+    """Bộ trụ mang theo: {phím ô: {name, cost}}. Ô chưa khai báo thì lấy theo các bước đặt trụ đã có."""
+    out = dict(macro["loadout"])
+    for s in macro["steps"]:
+        if s["type"] == "place" and s["key"] in SLOTS and s["key"] not in out:
+            out[s["key"]] = {"name": kind_of(s["tower"]), "cost": s["cost"]}
+    return out
+
+
+def knows_match(macro: dict) -> bool:
+    """Macro có bộ trụ hoặc giờ theo wave thì tự nhìn màn hình để theo trận. Còn lại chỉ là chuỗi phím và chuột."""
+    return bool(macro["loadout"]) or any(s["wave"] for s in macro["steps"])
 
 
 def to_image_clicks(steps: list[dict], rows) -> tuple[list[dict], int]:

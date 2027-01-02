@@ -1,0 +1,45 @@
+{
+  "$schema": "./tdx-map.schema.json",
+  "format": "tdx-map",
+  "version": 1,
+  "map_id": "oil_field_easy",
+  "map_name": "Oil Field",
+  "difficulty": "Easy",
+  "author": "",
+  "reference_camera": {"yaw_deg": 0, "pitch_deg": 80, "zoom_level": 0, "top_down_locked": true},
+  "compass_origin": {"u": 0.5, "v": 0.5, "north_offset_deg": 0},
+  "loadout": [
+    {"slot": 1, "tower_name": "Scout", "cost": 250},
+    {"slot": 2, "tower_name": "Sniper", "cost": 500}
+  ],
+  "waypoints": [
+    {
+      "id": "Scout #1",
+      "order": 1,
+      "tower_name": "Scout",
+      "compass_dir": "NW",
+      "uv": {"u": 0.328, "v": 0.347},
+      "polar_from_origin": {"bearing_deg": 296.57, "distance_uv": 0.34162},
+      "upgrade_target": [
+        {"order": 3, "path": "top", "level": 1},
+        {"order": 4, "path": "top", "level": 2, "when": {"wave": 3}}
+      ],
+      "retry_policy": {"max_retries": null, "retry_delay_ms": 0, "fallback_action": "later"}
+    },
+    {
+      "id": "Sniper #1",
+      "order": 2,
+      "tower_name": "Sniper",
+      "compass_dir": "SE",
+      "uv": {"u": 0.594, "v": 0.583},
+      "polar_from_origin": {"bearing_deg": 116.57, "distance_uv": 0.18634},
+      "when": {"wave": 2, "time_left_s": 20, "cash": 600},
+      "upgrade_target": [{"order": 5, "path": "bottom", "level": 2, "when": {"wave": 4}}],
+      "target_mode": "STRONGEST",
+      "offset_px": {"dx": 3, "dy": 0},
+      "height": 0.05,
+      "retry_policy": {"max_retries": 4, "retry_delay_ms": 500, "fallback_action": "recalibrate_camera"},
+      "note": "Trên đồi"
+    }
+  ]
+}

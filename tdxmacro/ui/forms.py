@@ -1,10 +1,10 @@
 """Hộp thoại nhập liệu sinh ra từ danh sách model.Field."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                               QPushButton, QSpinBox, QVBoxLayout, QWidget)
+from PySide6.QtCore import QEvent, QSize, Qt, Signal
+from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+                               QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+                               QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from .. import model, vision
 from .picker import to_pixmap
@@ -29,6 +29,7 @@ def _row(*widgets):
 
 class Form(QWidget):
     """pick(mode, points=()) mở Picker và trả về nó nếu người dùng chấp nhận, ngược lại None."""
+    folded = Signal()       # vừa mở hay đóng mục “Nâng cao”
 
     def __init__(self, fields, values, pick=None, towers=(), parent=None):
         super().__init__(parent)
@@ -37,11 +38,12 @@ class Form(QWidget):
         self.lay = QFormLayout(self)
         self.lay.setContentsMargins(0, 0, 0, 0)
         self.lay.setLabelAlignment(Qt.AlignLeft)
-        names = {f.name for f in fields}
-        for f in fields:
+        names, extra = {f.name for f in fields}, []
+        for f in sorted(fields, key=lambda f: f.more):      # mục ít dùng nằm cuối, giấu sau nút “Nâng cao”
             value = values.get(f.name, f.default)
             widget, read = self._make(f, value, towers)
             self.readers[f.name], self.widgets[f.name] = read, widget
+            widget.installEventFilter(self)
             if f.name == "y" and "x" in names:
                 self._pair("x", "y", "Vị trí")
             elif f.name == "y2":
@@ -50,12 +52,37 @@ class Form(QWidget):
                 self.lay.addRow("" if f.kind == "bool" else f.label, widget)
             if f.hint:
                 self.lay.addRow("", hint_label(f.hint))
+            if f.more:
+                extra.append((f, value, self.lay.rowCount() - (2 if f.hint else 1)))
+        if extra:
+            self._hide_extra(extra)
+
+    def eventFilter(self, widget, event):
+        """Lăn chuột để cuộn hộp thoại thì không được đổi nhầm số của ô đang nằm dưới con trỏ."""
+        if event.type() == QEvent.Wheel and isinstance(widget, (QAbstractSpinBox, QComboBox)) and not widget.hasFocus():
+            event.ignore()
+            return True
+        return super().eventFilter(widget, event)
+
+    def _hide_extra(self, extra):
+        first, last = extra[0][2], self.lay.rowCount()
+        button = QPushButton("Nâng cao", checkable=True)
+
+        def show(on):
+            for row in range(first + 1, last + 1):
+                self.lay.setRowVisible(row, on)
+            self.folded.emit()
+        self.lay.insertRow(first, "", _row(button))
+        button.toggled.connect(show)
+        changed = any(value != f.default for f, value, _ in extra)
+        button.setChecked(changed)
+        show(changed)
 
     def _pair(self, a, b, label):
-        button = QPushButton("Chọn trên ảnh game…")
+        button = QPushButton("Chọn trên ảnh…")
 
         def choose():
-            picker = self.pick("point")
+            picker = self.pick("point", [[self.widgets[name].value() for name in (a, b)]])
             if picker:
                 for name, v in zip((a, b), picker.points()[0]):
                     self.widgets[name].setValue(v)
@@ -170,11 +197,19 @@ class Form(QWidget):
         return {f.name: model.clean_value(f, self.readers[f.name]()) for f in self.fields}
 
 
+class _Fit(QScrollArea):
+    """Vừa khít nội dung, chỉ phải cuộn khi nội dung cao hơn màn hình."""
+
+    def sizeHint(self):
+        need, room = self.widget().sizeHint(), self.screen().availableGeometry().height() - 160
+        return QSize(need.width() + (20 if need.height() > room else 2), min(need.height(), room) + 2)
+
+
 class FormDialog(QDialog):
     def __init__(self, title, fields, values, pick=None, towers=(), parent=None, intro=""):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(620)
         self.form = Form(fields, values, pick, towers)
         self.result_values = None
         box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -185,9 +220,22 @@ class FormDialog(QDialog):
         lay = QVBoxLayout(self)
         if intro:
             lay.addWidget(hint_label(intro))
-        lay.addWidget(self.form)
+        self.area = _Fit(widgetResizable=True, frameShape=QFrame.NoFrame, horizontalScrollBarPolicy=Qt.ScrollBarAlwaysOff)
+        self.area.setWidget(self.form)
+        lay.addWidget(self.area)
         lay.addSpacing(8)
         lay.addWidget(box)
+        self.form.folded.connect(self._resize)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._resize()
+
+    def _resize(self):
+        self.area.updateGeometry()
+        self.resize(self.sizeHint().expandedTo(self.minimumSize()))
+        room = self.screen().availableGeometry()        # dài ra thì đừng để hai nút cuối lọt khỏi màn hình
+        self.move(self.x(), max(room.top(), min(self.y(), room.bottom() - self.height() - 40)))
 
     def _save(self):
         try:

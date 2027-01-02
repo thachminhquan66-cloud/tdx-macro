@@ -184,7 +184,7 @@ def test_reads_fake_hud():
     game.holding = 3
     check()
     game.say("Invalid placement!")
-    assert reader.messages(frame(game)) == {"invalid"}
+    assert set(reader.messages(frame(game))) == {"invalid"}
 
 
 @pytest.mark.parametrize("phase, kind", [("win", "win"), ("lose", "lose"), ("lobby", ""), ("map", "map"),

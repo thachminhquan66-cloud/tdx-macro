@@ -10,6 +10,7 @@ import bisect
 import difflib
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 
 import cv2
@@ -498,12 +499,12 @@ class Reader:
             if 20 * s <= w <= 38 * s and 20 * s <= h <= 38 * s and area >= .4 * w * h:
                 yield x + w / 2, y + h / 2
 
-    def messages(self, img) -> set[str]:
-        """Các thông báo đang hiện dưới đồng hồ, ví dụ {"invalid"} ngay sau khi đặt trụ hỏng."""
+    def messages(self, img) -> Counter:
+        """Các thông báo đang hiện dưới đồng hồ và số dòng của từng loại, ví dụ {"invalid": 1} sau khi đặt trụ hỏng."""
+        rows, found = [], Counter()
         if self.top is None:
-            return set()
+            return found
         cx, y, s = self.top
-        rows, found = [], set()
         for x0, y0, x1, y1 in self._lines(img, (cx - 150 * s, y + 52 * s, cx + 150 * s, y + 200 * s), 2 / s):
             row = next((r for r in rows if abs((r[1] + r[3] - y0 - y1) / 2) < 6 * s), None)
             if row:     # chữ đang mờ dần hay bị tách làm nhiều khung trên cùng một dòng
@@ -515,7 +516,7 @@ class Reader:
                 text = re.sub(r"[^A-Z]", "", vision.read_chars(_clip(img, *box))[0].upper())
                 for words, meaning in MESSAGES:
                     if difflib.SequenceMatcher(None, text[:len(words) + 3], words).ratio() > .72:
-                        found.add(meaning)
+                        found[meaning] += 1
                         break
         return found
 

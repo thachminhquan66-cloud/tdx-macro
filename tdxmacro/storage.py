@@ -82,6 +82,12 @@ def file_stem(macro: dict) -> str:
     return stem + "_" if reserved else stem
 
 
+def read_file(path: Path) -> bytes:
+    if path.stat().st_size > model.MAX_FILE_BYTES:
+        raise model.MacroError("File quá lớn")
+    return path.read_bytes()
+
+
 class Library:
     def __init__(self, folder: Path | None = None):
         self.folder = folder or data_dir() / "macros"
@@ -91,9 +97,7 @@ class Library:
         return sorted(self.folder.glob("*.json"), key=lambda p: p.name.lower())
 
     def load(self, path: Path) -> dict:
-        if path.stat().st_size > model.MAX_FILE_BYTES:
-            raise model.MacroError("File quá lớn")
-        return model.loads(path.read_bytes())
+        return model.loads(read_file(path))
 
     def save(self, path: Path, macro: dict) -> None:
         write_atomic(path, model.dumps(macro))

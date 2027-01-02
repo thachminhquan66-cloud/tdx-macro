@@ -1,5 +1,6 @@
 """Tower Defense X giả lập: HUD vẽ đúng bố cục đo từ game thật, có luật chơi, và một "người chơi" bấm phím chuột."""
 import math
+from collections import Counter
 from functools import lru_cache
 from unittest import mock
 
@@ -583,7 +584,7 @@ class FastReader(hud.Reader):
     def messages(self, img):
         now, words = self.game.clock.now(), {"Invalid": "invalid", "You need": "cash", "Maximum": "max",
                                              "Path locked": "locked", "Ability cool": "cooldown", "Select": "aim"}
-        return {m for text, until in self.game.said if until > now for w, m in words.items() if text.startswith(w)}
+        return Counter(m for text, until in self.game.said if until > now for w, m in words.items() if text.startswith(w))
 
     def icons(self, img, panel):
         return panel.seen

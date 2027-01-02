@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from . import vision
+from . import compass, vision
 
 STILL = 3.0          # chênh lệch trung bình giữa hai khung hình (0-255) được coi là đứng yên
 MIN_INLIERS = 20     # số điểm khớp tối thiểu để tin kết quả đo
@@ -35,6 +35,7 @@ class Pose:
     inliers: int
     size: tuple
     lean: float = 0.0       # độ nghiêng của camera, xem _flatten
+    stretch: float = 1.0    # khung hình đang bị bóp ngang bao nhiêu lần, xem unstretch
 
     def _local(self) -> np.ndarray:
         """Phép xoay + co giãn ngay giữa màn hình, đã bỏ phần méo do camera nghiêng."""
@@ -60,12 +61,24 @@ class Pose:
         x, y = self.map(cx, cy)
         return x - cx, y - cy
 
-    def map(self, x, y) -> tuple[float, float]:
-        return _project(self.matrix, x, y)
+    def map(self, x, y, height=0.0, offset=(0, 0)) -> tuple[float, float]:
+        """Điểm (x, y) của ảnh chuẩn đang hiện ở đâu. height: độ cao của chỗ đó, offset: nhích thêm vài pixel."""
+        x, y = compass.project(compass.lifted(self.matrix, height, self.reference), x, y)
+        middle = self.size[0] / 2
+        return middle + (x + offset[0] - middle) / self.stretch, y + offset[1]
+
+    @property
+    def reference(self) -> compass.Camera:
+        """Camera đã chụp ảnh chuẩn. Ống kính rộng hay hẹp suy ra từ độ nghiêng đo được, không đo được thì là 70 độ."""
+        if not 1e-4 < self.lean < 7e-4:
+            return compass.Camera()
+        pitch = math.radians(compass.Camera.pitch)
+        return compass.Camera(fov=math.degrees(2 * math.atan(self.size[1] / 2 * self.lean * math.tan(pitch))))
 
     def unmap(self, x, y) -> tuple[float, float]:
         """Ngược lại: điểm trên màn hình hiện tại nằm ở đâu trên ảnh chuẩn."""
-        return _project(np.linalg.inv(self.matrix), x, y)
+        middle = self.size[0] / 2
+        return _project(np.linalg.inv(self.matrix), middle + (x - middle) * self.stretch, y)
 
     def good(self) -> bool:
         """Đúng hướng và độ cao của góc chuẩn. Lệch ngang dọc do nhân vật đứng chỗ khác thì bù được hết bằng phép tính."""
@@ -79,6 +92,23 @@ class Pose:
 def _project(m, x, y) -> tuple[float, float]:
     u, v, w = m @ (x, y, 1.0)
     return float(u / w), float(v / w)
+
+
+def unstretch(img: np.ndarray, stretch: float) -> np.ndarray:
+    """Khung hình luôn bị ép về cỡ chuẩn, nên cửa sổ không phải 16:9 (toàn màn hình trên laptop 16:10, màn hình siêu rộng)
+    thì hình bị bóp ngang. Trả lại đúng tỉ lệ, giữ nguyên giữa màn hình, cắt bớt hoặc kéo dài hai mép cho đủ bề rộng.
+    """
+    if abs(stretch - 1) < .002:
+        return img
+    h, w = img.shape[:2]
+    return cv2.warpAffine(img, np.float32([[stretch, 0, w / 2 * (1 - stretch)], [0, 1, 0]]), (w, h),
+                          borderMode=cv2.BORDER_REPLICATE)
+
+
+def to_standard(img: np.ndarray, size=compass.REF) -> np.ndarray:
+    """Đưa ảnh chụp game cỡ bất kỳ về cỡ chuẩn theo đúng cách Roblox co giãn: giữ tâm và chiều cao, dư hay thiếu ở hai bên."""
+    h, w = img.shape[:2]
+    return unstretch(cv2.resize(img, size, interpolation=cv2.INTER_AREA), w / h / (size[0] / size[1]))
 
 
 def _flatten(lean: float, size) -> np.ndarray:
@@ -196,8 +226,12 @@ class Locator:
         self.lost = 0       # số lần liên tiếp không khớp mốc nào
         self.pose: Pose | None = None
 
-    def measure(self, img: np.ndarray, hide=None) -> Pose | None:
-        view = View(img, self.mask, hide)
+    def measure(self, img: np.ndarray, hide=None, stretch=1.0) -> Pose | None:
+        """hide: (x, y, rộng, cao) của bảng trụ đang mở. stretch: backend.stretch lúc chụp khung hình này."""
+        if hide:
+            middle = img.shape[1] / 2
+            hide = (round(middle + (hide[0] - middle) * stretch), hide[1], round(hide[2] * stretch), hide[3])
+        view = View(unstretch(img, stretch), self.mask, hide)
         recent = list(range(len(self.marks) - 1, 0, -1))
         skip = 4 * self.lost % max(1, len(recent))      # đang lạc thì mỗi lần thử sang một nhóm mốc khác
         for i in list(dict.fromkeys((0, self.last, *recent[skip:], *recent[:skip])))[:6]:
@@ -206,7 +240,7 @@ class Locator:
             if step is None:
                 continue
             matrix, self.lost = step.matrix @ base, 0
-            self.pose = Pose(matrix / matrix[2, 2], step.inliers, step.size, step.lean)
+            self.pose = Pose(matrix / matrix[2, 2], step.inliers, step.size, step.lean, stretch)
             self.last = i
             # Khớp còn ít: bản đồ đã nhiều trụ hơn, hoặc camera đã đi khá xa mốc này. Đặt mốc mới tại đây.
             if 2 * MIN_INLIERS <= step.inliers < 0.5 * usual:
@@ -222,6 +256,25 @@ class Locator:
         return None
 
 
+def between_pictures(old, old_mask, new, new_mask) -> np.ndarray | None:
+    """Ma trận đưa điểm trên ảnh chuẩn cũ sang ảnh chuẩn mới, None nếu hai ảnh không phải cùng một bản đồ.
+
+    Nhờ vậy chụp lại map ở góc khác, hay lấy ảnh của người khác, thì các điểm đã chấm vẫn nằm đúng chỗ trên bản đồ.
+    """
+    if old.shape != new.shape:
+        return None
+    masks = [None if mask is None else mask[:, :, 0] for mask in (old_mask, new_mask)]
+    tries = [masks]
+    if any(mask is None for mask in masks):     # ảnh mở từ file: nét nào nằm yên ở cả hai ảnh thì coi là HUD
+        still = ui_mask(old, new)
+        tries.insert(0, [still if mask is None else mask for mask in masks])
+    for a, b in tries:
+        pose = View(old, a).locate(View(new, b), tilt=True)
+        if pose is not None:
+            return pose.matrix
+    return None
+
+
 def _wrap(angle: float) -> float:
     return (angle + 180) % 360 - 180
 
@@ -235,7 +288,9 @@ class Calibrator:
     def __init__(self, player):
         self.p, self.cfg = player, player.macro["camera"]
         picture, mask = (vision.decode_image(self.cfg[k]) for k in ("reference", "ui_mask"))
-        self.mask = None if mask is None else mask[:, :, 0]
+        # Có phần để "Giữ nguyên" thì chuỗi chuẩn hoá không đưa camera về góc cũ được, nên đừng hất nó đi.
+        self.fixed = "none" in (self.cfg["pitch"], self.cfg["zoom"])
+        self.picture, self.mask = picture, None if mask is None else mask[:, :, 0]
         self.reference = None if picture is None else View(picture, self.mask)
         self.pose: Pose | None = None     # góc nhìn hiện tại, None = dùng nguyên toạ độ đã ghi
         self.locator = None
@@ -245,24 +300,30 @@ class Calibrator:
         self.ran, self.resets, self.next_guard = False, 0, 0.0
 
     # ---------------------------------------------------------------- toạ độ
-    def spot(self, x, y) -> tuple[int, int]:
-        if self.pose is None:
-            return x, y
-        x, y = self.pose.map(x, y)
+    def spot(self, x, y, height=0.0, offset=(0, 0)) -> tuple[int, int]:
+        """Điểm (x, y) của ảnh chuẩn đang hiện ở đâu trên màn hình."""
+        x, y = (x + offset[0], y + offset[1]) if self.pose is None else self.pose.map(x, y, height, offset)
         return round(x), round(y)
 
     def visible(self, x, y) -> bool:
         """Điểm này trên màn hình có click được không: trong khung hình và không nằm dưới HUD."""
         w, h = self.p.game.ref
-        middle = abs(x / w - .5)
-        return (.01 * w < x < .99 * w and .08 * h < y < .97 * h
-                and not (middle < .09 and y < .17 * h or middle < .33 and y > .85 * h))
+        return compass.is_safe(x / w, y / h)
+
+    def nearest(self, x, y) -> tuple[int, int]:
+        """Chỗ click được gần điểm (x, y) của ảnh chuẩn nhất: dùng để ngắm kỹ năng, không dùng để đặt trụ."""
+        x, y = self.spot(x, y)
+        if self.pose is None:
+            return x, y
+        w, h = self.p.game.ref
+        u, v = compass.nearest_safe(x / w, y / h)
+        return round(u * w), round(v * h)
 
     def measure(self) -> Pose | None:
         if self.locator is None:
             self.locator = Locator(self.reference, self.mask)
-        panel = self.p.view.panel
-        return self.locator.measure(self.p._frame(), panel and panel.rect)
+        panel, img = self.p.view.panel, self.p._frame()
+        return self.locator.measure(img, panel and panel.rect, self.p.game.stretch)
 
     def forget(self):
         """Ván mới: bản đồ trống trở lại, mọi mốc cũ đều bỏ."""
@@ -343,6 +404,23 @@ class Calibrator:
             self._act(lambda: self._zoom(cfg["zoom_in"]))
         self.settle()
 
+    def _split_ui(self) -> tuple[np.ndarray, np.ndarray]:
+        """Nhìn từ một góc khác hẳn rồi quay về góc chuẩn: phần đứng yên giữa hai ảnh là UI. (ảnh ở góc chuẩn, mặt nạ UI)"""
+        if self.fixed:
+            self._act(lambda: self._drag(300, 0), probe=True)
+        else:
+            down = -1 if self.cfg["pitch"] == "up" else 1
+            self._act(lambda: self._drag(0, -500 * down), probe=True)
+            self._act(lambda: self._zoom(4), probe=True)
+        before = unstretch(self.settle(), self.p.game.stretch)
+        if self.fixed:
+            self._act(lambda: self._drag(-300, 0), probe=True)
+        self._sequence()
+        after = unstretch(self.p._frame(), self.p.game.stretch)
+        if motion(before, after) < 2 * STILL:
+            raise RuntimeError("camera không phản hồi khi kéo chuột phải và lăn chuột")
+        return after, ui_mask(before, after)
+
     def _turn(self, pose: Pose, dx: int) -> Pose | None:
         """Xoay ngang dx pixel rồi cập nhật độ nhạy đo được."""
         self._act(lambda: self._drag(dx, 0), probe=True)
@@ -397,7 +475,14 @@ class Calibrator:
         start, attempt, self.ran = now(), 0, True
         while True:
             self.settle(hold=1.0, timeout=max(3.0, patience - (now() - start)))  # map đang tải, nhân vật đang rơi
-            self._sequence()
+            if self.reference is not None and self.mask is None and not self.fixed:
+                try:        # ảnh bản đồ mở từ file, chưa biết đâu là UI
+                    self.mask = self._split_ui()[1]
+                    self.reference, self.locator = View(self.picture, self.mask), None
+                except RuntimeError as e:
+                    self.p.log(f"Chưa tách được HUD khỏi bản đồ: {e}.")
+            else:
+                self._sequence()
             if self.reference is None:
                 return True
             pose = self._align_yaw() and self._confirm()
@@ -415,12 +500,15 @@ class Calibrator:
                 self.flip = -self.flip  # có thể cài đặt game đang đảo trục dọc
             self.p._sleep(1.0)
 
-    def bring(self, x, y) -> bool:
-        """Đi bộ tới khi điểm (x, y) của ảnh chuẩn vào hẳn trong khung hình. Vừa đi vừa đo nên không cần biết tốc độ."""
+    def bring(self, where) -> bool:
+        """Đi bộ tới khi một điểm vào hẳn trong khung hình. where() cho biết điểm đó đang hiện ở đâu.
+
+        Vừa đi vừa đo nên không cần biết nhân vật chạy nhanh hay chậm.
+        """
         w, h = self.p.game.ref
         speed, stuck = None, 0
         for _ in range(16):
-            sx, sy = self.spot(x, y)
+            sx, sy = where()
             if self.visible(sx, sy) and (speed is None or .1 * w < sx < .9 * w and .2 * h < sy < .78 * h):
                 return True
             # Cần kéo bản đồ bao nhiêu để điểm đó nằm gọn ở phần giữa màn hình.
@@ -485,16 +573,7 @@ class Calibrator:
     def snapshot(self) -> dict:
         """Chạy chuỗi chuẩn hoá và trả về ảnh chuẩn + mặt nạ UI để lưu vào macro."""
         self.settle(hold=1.0, timeout=10)
-        # Hất camera lên trước: cần một góc nhìn khác hẳn để tách UI ra khỏi bản đồ.
-        down = -1 if self.cfg["pitch"] == "up" else 1
-        self._act(lambda: self._drag(0, -500 * down), probe=True)
-        self._act(lambda: self._zoom(4), probe=True)
-        before = self.settle()
-        self._sequence()
-        after = self.p._frame()
-        if motion(before, after) < 2 * STILL:
-            raise RuntimeError("camera không phản hồi khi kéo chuột phải và lăn chuột")
-        mask = ui_mask(before, after)
+        after, mask = self._split_ui()
         if len(View(after, mask).points) < MIN_FEATURES:
             raise RuntimeError("góc nhìn có quá ít chi tiết để nhận lại, hãy phóng to bớt")
         return {"reference": vision.encode_photo(after, 88), "ui_mask": vision.encode_image(mask)}

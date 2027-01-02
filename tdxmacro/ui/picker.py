@@ -93,13 +93,13 @@ HELP = {
 
 
 class Picker(QDialog):
-    """capture() trả về ảnh BGR cỡ chuẩn hoặc ném lỗi kèm lời giải thích."""
+    """capture() trả về ảnh BGR cỡ chuẩn hoặc ném lỗi kèm lời giải thích. Có picture thì chọn trên ảnh đó, không chụp game."""
 
-    def __init__(self, mode, capture, size, parent=None, points=()):
+    def __init__(self, mode, capture, size, parent=None, points=(), picture=None):
         super().__init__(parent)
         self.mode, self.capture, self.size_ = mode, capture, size
         self.img = None
-        self.setWindowTitle("Chọn trên ảnh chụp game")
+        self.setWindowTitle("Chọn trên ảnh chụp game" if picture is None else "Chọn trên ảnh bản đồ")
         self.canvas = Canvas(mode)
         self.canvas.points = [QPoint(*p) for p in points]
         area = QScrollArea()
@@ -116,8 +116,9 @@ class Picker(QDialog):
         box.rejected.connect(self.reject)
         self.ok = box.button(QDialogButtonBox.Ok)
         row = QHBoxLayout()
-        for widget in (again, load, self.status):
+        for widget in (again, load) if picture is None else ():
             row.addWidget(widget)
+        row.addWidget(self.status)
         row.addStretch()
         row.addWidget(box)
         lay = QVBoxLayout(self)
@@ -126,7 +127,11 @@ class Picker(QDialog):
         lay.addLayout(row)
         self.resize(1330, 840)
         self.canvas.changed.connect(self._refresh)
-        self.shoot()
+        if picture is None:
+            self.shoot()
+        else:
+            self._set(picture)
+            self._refresh()
 
     def shoot(self):
         try:

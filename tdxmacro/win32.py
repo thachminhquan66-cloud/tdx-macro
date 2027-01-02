@@ -150,6 +150,7 @@ class Win32Backend:
         self.title, self.background = title, background
         self.stay_awake = stay_awake
         self.ref = (1280, 720)
+        self.stretch = 1.0      # xem backend.frame
         self.hwnd = None
         self._pos = (0, 0)      # vị trí chuột ảo khi chạy ngầm
         self._buttons = 0

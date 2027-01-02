@@ -94,7 +94,7 @@ def test_calibrate_saves_profile_and_same_map_reuses_it(win, monkeypatch):
     assert win.player is None and game.pitch == 80, win.log_box.toPlainText()
     assert [s["type"] for s in win.macro["steps"]] == ["camera"] + ["key"] * 4
     profile = win.macro["camera"]
-    assert profile["reference"] and profile["ui_mask"] and not win.camera_label.pixmap().isNull()
+    assert profile["reference"] and profile["ui_mask"] and not win.map.canvas.picture.isNull()
     monkeypatch.setattr(main_window.FormDialog, "ask", lambda self: {"name": "", "map": "oil rig", "difficulty": "Elite"})
     win.new_macro()
     assert win.macro["meta"]["difficulty"] == "Elite" and win.macro["camera"] == profile

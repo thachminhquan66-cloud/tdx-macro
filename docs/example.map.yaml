@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=./tdx-map.schema.json
+# Viết tay: chỉ ghi những gì cần. Mục bỏ trống thì macro tự lo (đọc giá, chờ đủ tiền, số lần thử lại theo Cài đặt).
+format: tdx-map
+version: 1
+map_name: Oil Field
+difficulty: Easy
+
+loadout:
+  - {slot: 1, tower_name: Scout}
+  - {slot: 2, tower_name: Sniper}
+  - {slot: 3, tower_name: Cryo Mortar}
+
+waypoints:
+  # Đặt xong thì nâng ngay lên 2-0.
+  - tower_name: Scout
+    uv: [0.328, 0.347]
+    upgrade_target: {top: 2}
+
+  - tower_name: Sniper
+    uv: [0.594, 0.583]
+    compass_dir: SE
+    target_mode: STRONGEST
+    upgrade_target: {top: 1, bottom: 2}
+
+  # Chỉ đặt khi wave 5 còn 30 giây và đã có 1.500. Đặt hụt thì căn lại camera rồi thử thêm một lượt.
+  - tower_name: Cryo Mortar
+    uv: [0.703, 0.25]
+    when: {wave: 5, time_left_s: "0:30", cash: 1500}
+    offset_px: {dx: 4, dy: 0}
+    retry_policy: {max_retries: 4, retry_delay_ms: 500, fallback_action: recalibrate_camera}

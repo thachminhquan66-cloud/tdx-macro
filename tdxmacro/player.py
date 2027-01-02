@@ -13,9 +13,10 @@ from collections import deque
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse
 
-from . import hud, vision
+from . import hud, model, vision
 from .backend import frame
 from .camera import Calibrator
+from .compass import Compass, direction
 from .smart import MatchOver, Smart
 
 
@@ -75,6 +76,7 @@ class Options:
     extra_delay: float = 0.0
     run_intro: bool = False
     snapshot: bool = False  # chỉ căn camera và chụp góc chuẩn, kết quả ở Player.snapshot
+    preview: bool = False   # chỉ rê chuột qua các chỗ đặt trụ, không bấm gì
     start_index: int = 0    # chạy thử từ một bước, chỉ áp dụng vòng đầu
 
 
@@ -89,6 +91,11 @@ def launch_uri(place_id: str, server_link: str = "") -> str:
     code = query.get("privateServerLinkCode", [""])[0]
     suffix = f"&linkCode={code}" if re.fullmatch(r"[\w-]+", code) else ""
     return f"roblox://placeId={place_id}{suffix}"
+
+
+def _on_map(step) -> tuple:
+    """Chỗ đặt trụ trên bản đồ, đúng thứ tự tham số của Calibrator.spot."""
+    return step["x"], step["y"], step["height"], (step["dx"], step["dy"])
 
 
 class Player(threading.Thread, Smart):
@@ -106,6 +113,7 @@ class Player(threading.Thread, Smart):
         self.error = ""
         self.last_img = None    # khung hình gần nhất, để chép vào hộp đen
         self.snapshot: dict = {}
+        self.prices: list = []  # giá ghi dưới 6 ô trụ, đọc lúc chụp góc chuẩn
         self.towers: dict[str, dict] = {}
         self._held_keys: list = []
         self._held_buttons: list = []
@@ -120,7 +128,8 @@ class Player(threading.Thread, Smart):
         self.camera = Calibrator(self)
         self.eyes = hud.Reader(self.clock.now)
         self._misses = 0         # số thao tác trụ hụt liên tiếp
-        self.timed = any(s["wave"] for s in macro["steps"])     # macro đi theo wave và đồng hồ của trận
+        # Macro đi theo trận: tự vào trận, canh theo wave và tiền, ở lại tới lúc trận kết thúc.
+        self.timed = model.knows_match(macro)
         self.results = {"win": 0, "lose": 0, "end": 0}
         self._forget_match()
 
@@ -139,6 +148,10 @@ class Player(threading.Thread, Smart):
                     self.snapshot = self.camera.snapshot()
                 except RuntimeError as e:
                     raise Stop(f"không lưu được góc chuẩn: {e}") from None
+                if self.eyes.read(img := self._frame(), False).towers is not None:
+                    self.prices = self.eyes.prices(img)
+            elif self.opt.preview:
+                self._preview()
             else:
                 self._main()
             self.log("Đã chạy xong.")
@@ -229,6 +242,24 @@ class Player(threading.Thread, Smart):
         if not self.game.align():
             self.log("Cảnh báo: không đưa được cửa sổ về đúng kích thước (có thể đang toàn màn "
                      "hình F11). Toạ độ sẽ được co giãn theo tỉ lệ.")
+
+    def _preview(self):
+        """Căn camera rồi đưa chuột tới từng chỗ đặt trụ, không bấm gì, để người soạn tự nhìn xem đã đúng chỗ chưa."""
+        if not self.camera.run():
+            raise Stop("camera không về được góc chuẩn, có thể đang ở map khác")
+        compass = Compass(**self.macro["compass"])
+        for index, s in enumerate(self.macro["steps"]):
+            if s["type"] != "place" or not s["enabled"]:
+                continue
+            self._notify("step", ("steps", index))
+            spot = self._reach(self._tower(s))
+            if spot is None:
+                continue
+            self._ready()
+            self.game.move(*spot)
+            w, h = self.game.ref
+            self.log(f"{s['tower']}: hướng {direction(compass.polar(s['x'] / w, s['y'] / h)[0])}, chuột đang ở {spot}.")
+            self._sleep(1.2)
 
     def _reset_match(self):
         self.towers, self._debt, self._misses = {}, 0.0, 0
@@ -450,7 +481,7 @@ class Player(threading.Thread, Smart):
             if not step["enabled"]:
                 continue
             self._notify("step", (section, index))
-            if step["wave"] and section == "steps":
+            if (step["wave"] or step["cash"]) and section == "steps":
                 self._wait_due(step)
                 self._debt = 0.0
             delay = step["delay"] / self.opt.speed + self.opt.extra_delay
@@ -606,7 +637,13 @@ class Player(threading.Thread, Smart):
 
     def _spot(self, tower):
         """Vị trí trụ trên màn hình lúc này, đã bù phần camera lệch so với góc chuẩn."""
-        return self.camera.spot(tower["step"]["x"], tower["step"]["y"])
+        return self.camera.spot(*_on_map(tower["step"]))
+
+    def _again(self, step, placing) -> bool:
+        """Đã hết lượt mà vẫn hụt: True nếu vừa căn lại camera xong và nên làm thêm một lượt ngay."""
+        if step["on_fail"] == "camera" and self.camera.reference is not None:
+            return self.camera.reset(f"{step['tower']} vẫn hụt")
+        return self._missed(placing)
 
     def _missed(self, placing) -> bool:
         """Đếm thao tác hụt liên tiếp. True nếu vừa căn lại camera xong và nên thử lại ngay."""
@@ -665,9 +702,10 @@ class Player(threading.Thread, Smart):
             self._wait_cost(s["cost"])
         start = self.clock.now()
         tower = self.towers[s["tower"]] = self._tower(s)
-        done = self._place(tower, self.settings["retries"])
-        if not done and self._missed(placing=True):
-            done = self._place(tower, self.settings["retries"])
+        retries = self.settings["retries"] if s["retries"] < 0 else s["retries"]
+        done = self._place(tower, retries)
+        if not done and self._again(s, placing=True):
+            done = self._place(tower, retries)
         self._debt += max(0.0, self.clock.now() - start - 0.1)
         if not done:
             self._failed(s, tower, f"chưa đặt được {s['tower']}")
@@ -697,7 +735,7 @@ class Player(threading.Thread, Smart):
             if attempt:
                 self.log(f"{s['tower']}: chưa thấy trụ, đặt lại lần {attempt}.")
                 self._press(self.settings["key_cancel"])
-                self._sleep(0.3)
+                self._sleep(max(0.3, s["retry_delay"]))
                 late = self._wait_spent(watch, self._patience / 2) if watch else 0  # lệnh trước tới muộn
             if not late:
                 self._press(s["key"])
@@ -754,11 +792,11 @@ class Player(threading.Thread, Smart):
                 continue
             start = self.clock.now()
             done = self._upgrade(tower, item, self.settings["retries"])
-            if not done and self._missed(placing=False):
+            if not done and self._again(s, placing=False):
                 done = self._upgrade(tower, item, self.settings["retries"])
             self._debt += max(0.0, self.clock.now() - start - 0.1)
             if not done:
-                if s["on_fail"] == "later":
+                if s["on_fail"] in ("later", "camera"):
                     tower["todo"].append(item)
                 self._failed(s, tower, f"chưa nâng được {s['tower']}")
 
@@ -874,7 +912,7 @@ class Player(threading.Thread, Smart):
         if not tower["alive"]:
             if not self._affordable(tower, tower["price"]):
                 return
-            if not self._place(tower, 0):
+            if not self._place(tower, max(0, tower["step"]["retries"])):
                 self._missed(placing=True)
                 self._postpone(tower)
                 return

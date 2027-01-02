@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import copy
 import time
+from functools import partial
 from pathlib import Path
 
 import cv2
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
                                QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox,
                                QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
@@ -14,14 +15,15 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QPlainTextEdit, QProgressDialog, QPushButton, QSpinBox,
                                QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
-from .. import backend, model, report, storage, updater, vision
+from .. import backend, mapfile, model, plan, report, storage, updater, vision
 from ..build_info import REPO, VERSION
 from ..learn import REVIEW
 from ..player import Options, Player
 from ..recorder import InputListener
 from ..recording import Recording
 from .forms import Form, FormDialog, hint_label
-from .picker import Picker, to_pixmap
+from .map_editor import MapEditor
+from .picker import Picker
 from .strip import Strip
 
 APP = "TDX Macro"
@@ -100,7 +102,8 @@ class MainWindow(QMainWindow):
         self.game = backend.create(self.settings["window_title"])
         self.listener = None
         self.setWindowTitle(f"{APP} {VERSION}")
-        self.resize(1120, 760)
+        room = QGuiApplication.primaryScreen().availableGeometry()
+        self.resize(min(1360, room.width() - 20), min(880, room.height() - 50))
         self._build()
         self.reload_library()
 
@@ -121,7 +124,9 @@ class MainWindow(QMainWindow):
         self.title.setProperty("role", "title")
         lay.addWidget(self.title)
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_steps(), "Thao tác")
+        self.map, self.steps_page = MapEditor(self), self._build_steps()
+        self.tabs.addTab(self.map, "Bản đồ")
+        self.tabs.addTab(self.steps_page, "Thao tác")
         self.tabs.addTab(self._build_tasks(), "Tác vụ nền")
         self.tabs.addTab(self._build_detect(), "Nhận diện")
         self.tabs.addTab(self._build_camera(), "Camera")
@@ -149,8 +154,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.list, 1)
         grid = QGridLayout()
         self.btn_new = button("Tạo mới", self.new_macro)
-        self.btn_import = button("Nhập file", self.import_macro, "Mở file macro người khác chia sẻ")
-        self.btn_export = button("Xuất file", self.export_macro, "Lưu ra file để chia sẻ")
+        self.btn_import = button("Nhập file", self.import_macro, "Mở file macro hoặc file bản đồ người khác chia sẻ")
+        self.btn_export = button("Xuất file", self.export_macro, "Lưu trọn macro ra file để chia sẻ")
         self.btn_delete = button("Xoá", self.delete_macro)
         for i, b in enumerate((self.btn_new, self.btn_import, self.btn_export, self.btn_delete)):
             grid.addWidget(b, i // 2, i % 2)
@@ -227,8 +232,8 @@ class MainWindow(QMainWindow):
                            ("Return", self.edit_step)):
             QShortcut(QKeySequence(keys), self.table, slot, context=Qt.WidgetShortcut)
         lay.addWidget(self.table, 1)
-        self.empty = hint_label("Chưa có bước nào. Vào game, nhấn F9 rồi chơi một trận thắng như bình thường. Macro tự nhìn "
-                                "màn hình để hiểu từng thao tác, tự dừng ghi khi trận kết thúc.")
+        self.empty = hint_label("Chưa có bước nào. Chấm trụ ở tab Bản đồ, hoặc vào game, nhấn F9 rồi chơi một trận thắng: macro "
+                                "tự nhìn màn hình để hiểu từng thao tác, tự dừng ghi khi trận kết thúc.")
         lay.addWidget(self.empty)
         return page
 
@@ -288,31 +293,14 @@ class MainWindow(QMainWindow):
 
     def _build_camera(self):
         page = QWidget()
-        outer = QHBoxLayout(page)
-        outer.setContentsMargins(0, 10, 0, 0)
-        outer.setSpacing(18)
-        left = self.camera_lay = QVBoxLayout()
-        left.addWidget(hint_label("Khi ghi một trận, góc chuẩn được chụp tự động lúc vào trận. Mỗi ván sau, bước Chuẩn hoá "
-                                  "camera đưa góc nhìn về đúng ảnh này: ép góc dọc, thu nhỏ hết cỡ, tự xoay ngang cho "
-                                  "khớp, rồi mới cho đặt trụ. Trụ nằm ngoài khung hình thì macro tự đi bộ tới gần."))
-        row = QHBoxLayout()
-        row.addWidget(button("Căn camera và lưu góc chuẩn", self.calibrate_camera))
-        row.addWidget(button("Lấy từ macro cùng map", self.reuse_camera,
-                             "Dùng lại góc chuẩn đã lưu trong một macro khác có cùng tên map"))
-        row.addStretch()
-        left.addLayout(row)
-        left.addStretch()
-        outer.addLayout(left, 1)
-        right = QVBoxLayout()
-        self.camera_label = QLabel()
-        self.camera_label.setFixedSize(448, 252)
-        self.camera_label.setAlignment(Qt.AlignCenter)
-        self.camera_label.setObjectName("preview")
-        right.addWidget(self.camera_label)
-        right.addWidget(hint_label("Ảnh góc chuẩn. Phải thấy bản đồ từ trên xuống. Nếu thấy bầu trời hoặc camera nằm "
-                                   "ngang, đổi Góc dọc sang “camera đảo trục” rồi căn lại."))
-        right.addStretch()
-        outer.addLayout(right)
+        self.camera_lay = lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 10, 0, 0)
+        lay.addWidget(hint_label("Góc chuẩn là ảnh ở tab Bản đồ. Mỗi ván, bước Chuẩn hoá camera ép góc dọc, thu nhỏ hết cỡ rồi "
+                                 "xoay ngang cho tới khi màn hình khớp với ảnh đó, xong mới đặt trụ. Trụ nằm ngoài khung hình "
+                                 "thì macro tự đi bộ tới gần."))
+        lay.addWidget(hint_label("Ảnh chụp map mà thấy bầu trời hoặc camera nằm ngang thì đổi Góc dọc sang “camera đảo trục” rồi "
+                                 "chụp lại."))
+        lay.addStretch()
         return page
 
     def _build_info(self):
@@ -349,8 +337,7 @@ class MainWindow(QMainWindow):
             row.addWidget(QLabel(label))
             row.addWidget(widget)
         self.intro = QCheckBox("Chạy phần vào trận")
-        self.intro.setToolTip("Chỉ cần cho macro chỉ có phím và chuột. Macro ghi từ một trận TDX thì tự nhìn màn hình để\n"
-                              "biết đang ở sảnh hay đã vào trận.")
+        self.intro.setToolTip("Macro này chỉ có phím và chuột nên không tự biết đang ở sảnh hay đã vào trận")
         self.background = QCheckBox("Chạy ngầm (thử nghiệm)")
         self.background.setToolTip("Gửi thao tác thẳng vào cửa sổ, không chiếm chuột.\n"
                                    "Roblox thường bỏ qua kiểu thao tác này, hãy thử với macro ngắn trước.")
@@ -425,12 +412,14 @@ class MainWindow(QMainWindow):
     def _show(self, path, macro):
         self.path, self.macro = path, macro
         self.undo_stack, self.redo_stack = [], []
-        self._refresh_all()
+        self._refresh_all(fresh=True)
 
-    def _refresh_all(self):
+    def _refresh_all(self, fresh=False):
+        """fresh: vừa mở một macro khác."""
         m = self.macro
         self.title.setText(m["meta"]["name"] or self.path.stem if m else "Chưa chọn macro")
         self._update_enabled()
+        self.map.refresh(fresh=fresh)
         self.refresh_steps()
         self.refresh_tasks()
         for old in (self.info_form, self.rebuild_form, self.camera_form):
@@ -438,7 +427,6 @@ class MainWindow(QMainWindow):
                 old.setParent(None)
                 old.deleteLater()
         self.info_form = self.rebuild_form = self.camera_form = None
-        self.camera_label.clear()
         if not m:
             self.description.clear()
             return
@@ -462,12 +450,6 @@ class MainWindow(QMainWindow):
             signal = {"bool": "toggled", "choice": "currentIndexChanged"}.get(f.kind, "valueChanged")
             getattr(w, signal).connect(self._camera_changed)
         self.camera_lay.insertWidget(2, self.camera_form)
-        picture = vision.decode_image(m["camera"]["reference"]) if m["camera"]["reference"] else None
-        if picture is None:
-            self.camera_label.setText("Chưa lưu góc chuẩn")
-        else:
-            self.camera_label.setPixmap(to_pixmap(picture).scaled(
-                self.camera_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def _update_enabled(self):
         busy, has, recording = self.busy, self.macro is not None, self.recording is not None
@@ -504,6 +486,7 @@ class MainWindow(QMainWindow):
     def _time_travel(self, source, target):
         if not source or self.busy:
             return
+        self.map.finish_align(False)
         target.append(model.dumps(self.macro))
         self.macro = model.loads(source.pop())
         self.library.save(self.path, self.macro)
@@ -537,29 +520,53 @@ class MainWindow(QMainWindow):
             macro["detect"] = copy.deepcopy(self.macro["detect"])
             macro["detect"]["deselect"] = None
         camera = self._camera_for_map(v["map"])
-        if not camera and self.macro and self.macro["meta"]["map"].lower() == v["map"].lower() and v["map"]:
-            camera = (self.path.stem, self.macro["camera"]) if self.macro["camera"]["reference"] else None
         if camera:
-            macro["camera"] = copy.deepcopy(camera[1])
+            macro["camera"] = camera[1]
             macro["steps"].append(model.new_step("camera", delay=1))
+        if v["map"] and v["difficulty"] in model.DIFFICULTIES:
+            macro["intro"] = plan.way_in(v["map"], v["difficulty"])
         self.reload_library(self.library.add(macro))
+        self.tabs.setCurrentWidget(self.map)
         if camera:
-            self.log(f"Dùng lại góc camera chuẩn của map này từ {camera[0]}.")
+            self.log(f"Dùng lại ảnh bản đồ của map này từ {camera[0]}.")
 
     def import_macro(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "Nhập macro", "", "Macro (*.json)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "Nhập macro hoặc bản đồ", "", "Macro, bản đồ (*.json *.yaml *.yml)")
         last = None
         for path in map(Path, paths):
             try:
-                macro = self.library.load(path)
+                macro, notes = mapfile.loads(storage.read_file(path))
             except (OSError, model.MacroError) as e:
                 self.warn(f"Không nhập được {path.name}.\n{e}")
                 continue
+            camera = None if macro["camera"]["reference"] else self._camera_for_map(macro["meta"]["map"])
+            if camera and plan.has_points(macro):
+                macro["camera"].update({k: camera[1][k] for k in model.CAMERA_IMAGES})
+                notes.append(f"Đang mượn ảnh bản đồ của {camera[0]}, hãy xem các trụ đã nằm đúng chỗ chưa")
             last = self.library.add(macro)
             self.log(f"Đã nhập “{macro['meta']['name']}” ({len(macro['steps'])} bước, "
                      f"{len(macro['tasks'])} tác vụ nền).")
+            if notes:
+                self.warn(f"Đã nhập {path.name}, có vài chỗ cần xem lại:\n\n• " + "\n• ".join(notes[:12])
+                          + (f"\n… và {len(notes) - 12} chỗ khác" if len(notes) > 12 else ""))
         if last:
             self.reload_library(last)
+
+    def export_map(self, suffix):
+        """Xuất kế hoạch đặt trụ ra file dễ đọc, dễ sửa tay. suffix: .json hoặc .yaml"""
+        path, _ = QFileDialog.getSaveFileName(self, "Xuất bản đồ", f"{storage.file_stem(self.macro)}.map{suffix}",
+                                              f"Bản đồ (*{suffix})")
+        if not path:
+            return
+        text, lost = mapfile.dumps(self.macro, suffix == ".yaml")
+        try:
+            storage.write_atomic(Path(path), text)
+        except OSError as e:
+            self.warn(f"Không lưu được file.\n{e}")
+            return
+        self.log(f"Đã xuất bản đồ ra {path}")
+        if lost:
+            self.log(f"File bản đồ không chứa được: {', '.join(lost)}. Cần đủ mọi thứ thì bấm “Xuất file”.")
 
     def export_macro(self):
         path, _ = QFileDialog.getSaveFileName(self, "Xuất macro", storage.file_stem(self.macro) + ".json",
@@ -584,6 +591,7 @@ class MainWindow(QMainWindow):
 
     def refresh_steps(self, select=None):
         steps = self.live if self.live is not None else self.macro[self.section_key] if self.macro else []
+        self.intro.setVisible(bool(self.macro and self.macro["intro"]) and not model.knows_match(self.macro))
         self.table.setUpdatesEnabled(False)
         self.table.setRowCount(len(steps))
         for r, s in enumerate(steps):
@@ -623,6 +631,7 @@ class MainWindow(QMainWindow):
             self.warn(str(e))
             return
         self.refresh_steps(select)
+        self.map.refresh()
 
     def capture(self):
         if not self.game.available:
@@ -639,16 +648,20 @@ class MainWindow(QMainWindow):
             raise RuntimeError("không đọc được hình từ cửa sổ Roblox")
         return img
 
-    def pick(self, mode, points=()):
+    def pick(self, mode, points=(), picture=None):
+        """picture: chọn trên ảnh này thay vì ảnh chụp cửa sổ game."""
         size = (self.macro["window"]["width"], self.macro["window"]["height"])
-        picker = Picker(mode, self.capture, size, QApplication.activeModalWidget() or self, points)
+        picker = Picker(mode, self.capture, size, QApplication.activeModalWidget() or self, points, picture)
         QTimer.singleShot(0, lambda: (picker.raise_(), picker.activateWindow()))
         return picker if picker.exec() == QDialog.Accepted else None
 
     def _ask_step(self, step):
         spec = model.STEP_TYPES[step["type"]]
-        towers = model.tower_names(self.macro["intro"] + self.macro["steps"])
-        v = FormDialog(spec.label, spec.fields + model.COMMON_FIELDS, step, self.pick, towers, self).ask()
+        towers, pick = model.tower_names(self.macro["intro"] + self.macro["steps"]), self.pick
+        if step["type"] in ("place", "ability"):        # chỗ trên bản đồ: chọn trên ảnh bản đồ, vì camera lúc này có thể khác
+            picture = vision.decode_image(self.macro["camera"]["reference"])
+            pick = partial(self.pick, picture=picture)
+        v = FormDialog(spec.label, spec.fields + model.COMMON_FIELDS, step, pick, towers, self).ask()
         return None if v is None else {"type": step["type"], **v}
 
     def add_step(self, kind):
@@ -771,11 +784,11 @@ class MainWindow(QMainWindow):
         values = self.camera_form.values()
         self.change(lambda m: m["camera"].update(values))
 
-    def _camera_for_map(self, map_name):
-        """(tên file, hồ sơ camera) của macro đầu tiên cùng map đã lưu góc chuẩn, hoặc None."""
+    def _camera_for_map(self, map_name, other_than=None):
+        """(tên file, hồ sơ camera) của macro đầu tiên cùng map đã có ảnh bản đồ, hoặc None."""
         wanted = map_name.strip().lower()
         for path in self.library.paths() if wanted else ():
-            if path == self.path:
+            if path == other_than:
                 continue
             try:
                 other = self.library.load(path)
@@ -786,20 +799,26 @@ class MainWindow(QMainWindow):
         return None
 
     def reuse_camera(self):
-        found = self._camera_for_map(self.macro["meta"]["map"])
+        found = self._camera_for_map(self.macro["meta"]["map"], self.path)
         if not found:
-            self.log("Không có macro nào khác cùng tên map (tab Thông tin) đã lưu góc chuẩn.")
+            self.log("Không có macro nào khác cùng tên map (tab Thông tin) đã có ảnh bản đồ.")
             return
         self._apply_camera(found[1])
-        self.log(f"Đã dùng góc chuẩn của {found[0]}. Vị trí trụ phải được ghi ở đúng góc nhìn này.")
+        self.log(f"Đã dùng ảnh bản đồ của {found[0]}.")
 
     def _apply_camera(self, profile):
+        """Đổi ảnh bản đồ, các trụ đã chấm dời theo."""
+        known = []
+
         def edit(m):
-            m["camera"].update(profile)
+            known.append(plan.change_picture(m, profile))
             if not any(s["type"] == "camera" for s in m["intro"] + m["steps"]):
                 m["steps"].insert(0, model.new_step("camera", delay=1))
         self.change(edit)
         self._refresh_all()
+        if plan.has_points(self.macro):
+            self.log("Các trụ đã chấm được dời theo sang ảnh mới." if known[0] else
+                     "Không so được ảnh mới với ảnh cũ nên các trụ giữ nguyên chỗ trên ảnh. Nếu bị lệch, bấm “Căn lại”.")
 
     def pick_detect(self, key):
         mode = {"deselect": "point", "panel_image": "image"}.get(key, "region")
@@ -916,6 +935,7 @@ class MainWindow(QMainWindow):
         rows = self.selected()
         self._insert_at = rows[-1] + 1 if rows else None
         self.recording, self.live, self.recording_since = recording, [], time.monotonic()
+        self.tabs.setCurrentWidget(self.steps_page)
         self.refresh_steps()
         self._update_enabled()
         self.status.setText("Đang ghi")
@@ -972,7 +992,7 @@ class MainWindow(QMainWindow):
 
         def edit(m):
             if recording.camera and during:
-                m["camera"].update(recording.camera)
+                plan.change_picture(m, recording.camera)
             if before:
                 m["intro"] = before
                 m["meta"]["map"] = m["meta"]["map"] or next((s["text"].title() for s in before if s["type"] == "pick_map"), "")
@@ -990,6 +1010,8 @@ class MainWindow(QMainWindow):
             self.change(edit)
         self.section.setCurrentIndex(0 if during else 1)
         self._refresh_all()
+        if during and self.macro["camera"]["reference"]:
+            self.tabs.setCurrentWidget(self.map)
         if before:
             self.log(f"Phần vào trận: {len(before)} bước.")
         if during:
@@ -1019,7 +1041,8 @@ class MainWindow(QMainWindow):
         else:
             self.run_macro()
 
-    def run_macro(self, from_selected=False):
+    def run_macro(self, from_selected=False, preview=False):
+        """preview: chỉ căn camera rồi rê chuột qua các chỗ đặt trụ."""
         if self.player or not self.macro:
             return
         if not self.game.available:
@@ -1034,9 +1057,12 @@ class MainWindow(QMainWindow):
         if from_selected:
             self.section.setCurrentIndex(0)
             start = (self.selected() or [0])[0]
-        options = Options(1 if from_selected else self.loops.value(), self.speed.value(), self.extra.value(),
-                          self.intro.isChecked() and not from_selected, start_index=start)
-        self._start(copy.deepcopy(self.macro), options, self.background.isChecked())
+        part = from_selected or preview
+        options = Options(1 if part else self.loops.value(), self.speed.value(), self.extra.value(),
+                          self.intro.isChecked() and not part, preview=preview, start_index=start)
+        self._start(copy.deepcopy(self.macro), options, self.background.isChecked() and not preview)
+        if preview:
+            self.status.setText("Đang rê thử, đừng chạm chuột…")
 
     def _start(self, macro, options, background, then=None):
         """then: hàm gọi khi chạy xong không lỗi."""
@@ -1061,9 +1087,10 @@ class MainWindow(QMainWindow):
 
     def _save_camera(self, player):
         self._apply_camera(player.snapshot)
-        self.tabs.setCurrentIndex(3)
-        self.log("Đã lưu góc chuẩn, hãy nhìn ảnh ở tab Camera xem đã đúng từ trên xuống chưa. Nếu đầu ván còn màn "
-                 "hình tải lâu, đặt bước Chuẩn hoá camera sau một bước Chờ hình ảnh.")
+        self.change(lambda m: plan.set_prices(m, player.prices))
+        self.map.refresh()
+        self.tabs.setCurrentWidget(self.map)
+        self.log("Đã chụp map. Ảnh phải nhìn từ trên xuống; thấy bầu trời thì xem tab Camera.")
         self.activateWindow()
 
     def _on_player(self, kind, value):
@@ -1088,6 +1115,8 @@ class MainWindow(QMainWindow):
             if not self._then and self.section_key == section:
                 self.table.clearSelection()
                 self.table.selectRow(index)
+            if not self._then and section == "steps":
+                self.map.follow(index)
             step = self.player.macro[section][index]
             value = f"{'vào trận ' if section == 'intro' else ''}bước {index + 1}: {model.STEP_TYPES[step['type']].label}"
         self._run_state[kind] = value
