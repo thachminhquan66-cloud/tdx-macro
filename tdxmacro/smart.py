@@ -9,7 +9,7 @@ import math
 import re
 
 from . import hud, model, vision
-from .learn import BUTTONS, SIDES, alike, bare
+from .learn import BUTTONS, SIDES, alike, bare, vote_prompt
 
 # Chỗ vừa bị báo "Invalid placement" thì nhích dần ra xung quanh, như người chơi vẫn làm.
 NUDGES = ((4, 0), (-4, 0), (0, 4), (0, -4), (6, 6), (-6, 6), (6, -6), (-6, -6), (10, 0), (-10, 0), (0, 10), (0, -10))
@@ -388,6 +388,10 @@ class Smart:
         lines = vision.read_lines(img)
         return lines, hud.scene_of(lines, img.shape[1])
 
+    def _entered(self):
+        """Trận vừa mở: số trụ thấy trước đó là số giả lúc game đang tải."""
+        self._have, self._fewer, self._lost = self.view.towers, 0, 0
+
     def _join(self):
         """Đi từ chỗ đang đứng (sảnh, màn chọn map hay độ khó) tới lúc đặt trụ được. Đang trong trận rồi thì thôi."""
         for _ in range(4):
@@ -403,10 +407,11 @@ class Smart:
         i = next((i for i, s in enumerate(intro) if self._offers(s, lines, scene)), len(intro) if self.view.visible else 0)
         self.log("Đang vào trận." if i < len(intro) else "Đang chờ trận bắt đầu.")
         tries = 0
-        while not self._press_through(i):
+        while not self._press_through(i) or self._entered():
             end = self.clock.now() + 20
             while self.clock.now() < end:
                 if self._in_match():
+                    self._entered()
                     return
                 self._sleep(.4, tick=True)
             tries += any(s["enabled"] for s in intro)
@@ -516,7 +521,11 @@ class Smart:
 
             def still():
                 return spot if vision.difference(vision.patch(self._frame(), *spot, 80), before) < 15 else None
-        elif kind != "click_image":
+        elif kind == "pick_map" and step["walk"]:
+            if self._vote_on_foot(step):
+                return
+            self.log("Không đi tới bảng map được, click thẳng vào bảng.")
+        if kind in ("pick_map", "click_text"):
             board = kind == "pick_map"
             count = _votes(lines, spot, board)
             if len(count) == 3 and count[0] == count[2] != "0":
@@ -525,11 +534,46 @@ class Smart:
                 def still():
                     now = self._read()[0]
                     here = _text_spot(now, step)
+                    if here and not board and math.dist(here, spot) > 60:
+                        return None     # cùng chữ nhưng ở chỗ khác, ví dụ "Easy" trên dòng báo đang chờ server
                     return here if here and _votes(now, here, board) == count else None
-        elif step["verify"]:
+        elif kind == "click_image" and step["verify"]:
             def still():
                 return self._find_image(step)
         self._click_button(spot, still, 4)
+
+    def _vote_on_foot(self, step) -> bool:
+        """Đi bộ tới trước bảng map, thấy lời nhắc "[E] Vote" của đúng map thì giữ E tới khi game nhận."""
+        middle, off, speed, before = self.game.ref[0] / 2, 0.0, 200.0, None
+        for _ in range(24):
+            lines, scene = self._read()
+            if scene.kind != "map":
+                return False
+            near = vote_prompt(lines)
+            if alike(near, step["text"]) >= .75:
+                self._ready()
+                self._key("e", True)
+                end = self.clock.now() + 2.5
+                while self.clock.now() < end:
+                    self._sleep(.25)
+                    if not vote_prompt(self._read()[0]):    # lời nhắc tắt đi là đã nhận
+                        break
+                self._key("e", False)
+                self._sleep(.5)
+                return True
+            board = _text_spot(lines, step)
+            if board:
+                off = board[0] - middle
+                if before and abs(before[0] - off) > 15:    # vừa đi vừa đo nên không cần biết nhân vật chạy nhanh hay chậm
+                    speed = min(max(abs(before[0] - off) / before[1], 60), 1500)
+            sideways = abs(off) > 60
+            hold = min(max(abs(off) / speed, .08), .8) if sideways else .3
+            before = (off, hold) if sideways and board else None
+            self._press(("a" if off < 0 else "d") if sideways else "w", hold)
+            if not board:
+                off = 0.0
+            self._sleep(.3)
+        return False
 
     # ---------------------------------------------------------------- trụ bị phá
     def _find_lost(self):

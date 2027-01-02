@@ -19,8 +19,8 @@ def still_macro():
     return macro
 
 
-def learn(game, play, macro, fast=True):
-    recording, said = record(game, play, SETTINGS, macro, fast)
+def learn(game, play, macro, fast=True, drag=0.0):
+    recording, said = record(game, play, SETTINGS, macro, fast, drag)
     macro["camera"].update(recording.camera)
     macro["intro"], macro["steps"] = recording.result()
     macro["rebuild"]["enabled"] = True
@@ -153,6 +153,49 @@ def test_loops_from_any_screen(entered, phase, deaf):
     want = ["VOLCANO", "EXPERT"] * 2
     assert again.played == want[{"vote": 1, "play": 2}.get(phase, 0):], "\n".join(log)
     assert player.results["win"] == 2 and not player.error
+
+
+def through_menus(h):
+    """Chọn chế độ, độ khó bằng thẻ ở sảnh rồi đi bộ tới bảng map và giữ E."""
+    h.wait(1); h.click(77, 300, after=1); h.click(560, 600, after=1); h.click(300, 600, after=1)
+    h.click(1000, 660, after=1) if h.game.hard else h.click(340, 500, after=1)
+    h.wait(7); h.down("d"); h.wait(1); h.up("d"); h.wait(.3); h.down("w"); h.wait(.8); h.up("w"); h.wait(.5)
+    h.key("e", hold=1, after=1.5); h.click(690, 604, after=4)
+    h.until(0, 8); h.place(1, (700, 700)); h.wait(2); h.key("e")
+    h.until(2, 12); h.place(2, (900, 760)); h.key("e"); h.until(3, 0)
+
+
+@pytest.mark.parametrize("hard, drag", [(False, 0), (True, 5.0)], ids=["easy", "endless-slow-pc"])
+def test_enters_through_menus(hard, drag):
+    """Cách vào trận bằng thẻ ở sảnh và phím E trước bảng map, kể cả khi máy lúc ghi chậm gấp nhiều lần."""
+    game = TdxGame(FakeClock(), phase="lobby", menus=True, **SHORT)
+    game.hard = hard
+    macro, _, said = learn(game, through_menus, still_macro(), drag=drag)
+    mode, board = "Endless" if hard else "Easy", game.played[0]
+    assert game.chose == ["Solo", "Survival", mode] and board
+    assert [(s["type"], s.get("text")) for s in macro["intro"]] == [
+        ("click_text", "PLAY"), ("click_text", "Solo"), ("click_text", "Survival"), ("click_text", mode),
+        ("pick_map", board), ("click_text", "READY")], said
+    again = TdxGame(FakeClock(), phase="lobby", menus=True, **SHORT)
+    again.offer = ["SUBWAY", "CASTLE", "HARBOR", board][::-1]      # lần này map đó nằm ở bảng khác
+    player, log = replay(again, macro, SETTINGS)
+    assert again.chose == game.chose and again.played == [board], "\n".join(log)
+    assert again.towers_now() == game.towers_now() and player.results["win"] == 1, "\n".join(log)
+
+
+def test_slow_pc_keeps_every_step():
+    """Máy chậm: nhìn HUD được ưu tiên trước việc đọc chữ trên nút, nên không mất thao tác nào trong trận."""
+    def match(h):
+        h.wait(1); h.click(77, 300); h.wait(8); h.click(BOARDS[1], 150, after=1); h.click(690, 604, after=4)
+        h.click(688, 396, after=1); h.click(640, 487, after=4); h.until(0, 8); five_waves(h)
+    found = []
+    for drag in (0, 5.0):
+        game = TdxGame(FakeClock(), waves=5, cash=3000, bonus=1500, phase="lobby", prep=15)
+        macro, _, _ = learn(game, match, still_macro(), drag=drag)
+        # Nhìn thưa thì thứ tự trong cùng một giây có thể lệch nhau, điều đó không ảnh hưởng lúc chơi lại.
+        found.append([sorted((s["type"], s.get("tower") or "", s.get("level") or 0, s.get("x"), s.get("y")) for s in macro[k])
+                      for k in ("intro", "steps")])
+    assert found[0] == found[1] and len(found[0][1]) == 23
 
 
 def test_stops_when_the_map_never_comes(entered):

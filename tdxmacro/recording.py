@@ -14,6 +14,8 @@ from .player import Options, Player
 
 class Recording(threading.Thread):
     EVERY = .2          # nhìn màn hình mỗi chừng này giây
+    SLOW = 2.0          # một lần nhìn lâu hơn mức này (trong trận thì một nửa) là máy quá tải, dễ bỏ sót thao tác
+    FINISH = 20.0       # dừng ghi rồi thì đọc nốt các nút đã bấm tối đa chừng này giây
 
     def __init__(self, macro, backend, settings, listener, on_event=None, clock=None):
         """on_event(loại, giá trị), gọi từ luồng này:
@@ -32,6 +34,8 @@ class Recording(threading.Thread):
         self._player: Player | None = None      # đang căn camera
         self._undo, self._shown, self._shown_at = 0, None, -math.inf
         self._hwnd = backend.hwnd
+        self._slow, self._warned = 0, -math.inf
+        self._postpone = False      # đọc chữ trên nút quá chậm: để dành tới lúc dừng ghi
 
     def stop(self):
         self._halt.set()
@@ -54,14 +58,20 @@ class Recording(threading.Thread):
 
     def run(self):
         try:
+            self.listener.entering = True
             self.listener.begin()
             going = True
             while going and not self._halt.is_set():
                 start = time.perf_counter()
                 going = self.look()
                 self._halt.wait(max(.02, self.EVERY - (time.perf_counter() - start)))
-            if going:       # bấm dừng ngay sau thao tác cuối: nhìn thêm một lần để biết kết quả của nó
+            if going and not self._slow:    # bấm dừng ngay sau thao tác cuối: nhìn thêm một lần để biết kết quả của nó
                 self.session.look()
+            self.listener.end()
+            left = len(self.session.learner.pressed)
+            if left:
+                self.notify("log", f"Đã dừng ghi. Đang đọc nốt {left} nút cậu đã bấm lúc vào trận…")
+                self.session.learner.read_buttons(self.FINISH)
         except Exception as e:  # luồng nền: phải báo lên giao diện thay vì chết im lặng
             self.error = f"{type(e).__name__}: {e}"
         finally:
@@ -74,13 +84,21 @@ class Recording(threading.Thread):
         if self.backend.find() and self.backend.hwnd != self._hwnd:     # từ sảnh vào trận có thể mở cửa sổ mới
             self._hwnd = self.backend.hwnd
             self.backend.align()
-        ready = learner.ready
+        ready, start = learner.ready, time.perf_counter()
         going = self.session.look()
+        self._watch_speed(time.perf_counter() - start)
         while self._undo:
             self._undo -= 1
             learner.undo()
         if learner.ready and not ready:
+            self.listener.entering = False
             self._calibrate()
+        elif (not learner.ready and learner.pressed and not (self._slow or self._postpone)
+              and self.now() - learner.pressed[0].at > 1.6):
+            # Đọc chữ trên nút tốn sức hơn nhìn HUD nhiều: chỉ làm khi máy theo kịp, không thì để dành tới lúc dừng ghi.
+            start = time.perf_counter()
+            learner.read_button()
+            self._postpone = time.perf_counter() - start > self.SLOW
         self.notify("view", (learner.track.wave, learner.track.left(self.now()), learner.view))
         if self.now() - self._shown_at > .5:
             steps, self._shown_at = learner.steps(), self.now()
@@ -88,6 +106,15 @@ class Recording(threading.Thread):
                 self._shown = steps
                 self.notify("steps", steps)
         return going
+
+    def _watch_speed(self, took):
+        """Máy chậm tới mức dễ ghi sót thì báo ngay, đừng để người chơi chơi hết trận mới biết."""
+        limit = self.SLOW / 2 if self.session.learner.ready else self.SLOW
+        self._slow = self._slow + 1 if took > limit else 0
+        if (self._slow >= 2 or took > 3 * limit) and self.now() - self._warned > 30:
+            self._warned = self.now()
+            self.notify("odd", f"MÁY QUÁ CHẬM: mỗi lần nhìn màn hình mất {took:.1f} giây nên dễ ghi sót. Hãy tắt bớt ứng "
+                               "dụng (quay màn hình, trình duyệt) hoặc giảm đồ hoạ Roblox rồi ghi lại.")
 
     # ---------------------------------------------------------------- camera
     def _calibrate(self):

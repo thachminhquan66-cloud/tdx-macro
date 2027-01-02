@@ -24,6 +24,10 @@ PANEL = (34, 110, 217, 465)
 MAPS = ("OIL FIELD", "MIDNIGHT ROAD", "BASEPLATE", "APOCALYPSE", "HARBOR", "SNOWY PEAK", "JUNGLE RUINS", "SUBWAY", "CASTLE",
         "VOLCANO", "MOON BASE", "DESERT TOWN")
 BOARDS = (397, 582, 757, 943)       # giữa từng bảng map, tên map ở y = 210
+MENUS = (("Choose a Party Type", (("Solo", "Private Lobby"), ("Find A Team", ""))),
+         ("Choose a Gamemode", (("Survival", "Our Classic Mode"), ("PVP", ""), ("Events", ""))),
+         ("Choose a Difficulty", (("Easy", ""), ("Intermediate", ""), ("Elite", ""), ("Expert", ""), ("Nightmare", ""),
+                                  ("Endless", ""))))
 CARDS = {"EASY": (543, 306), "INTERMEDIATE": (640, 306), "ELITE": (591, 396), "EXPERT": (688, 396)}
 
 
@@ -73,7 +77,8 @@ class TdxGame(FakeCamera):
     """Trận đấu: phase là lobby, map, vote, play, win hoặc lose."""
 
     def __init__(self, clock, waves=5, wave_seconds=30, cash=1500, bonus=900, drip=8, phase="play", kills=(), seed=1,
-                 prep=0, **camera):
+                 prep=0, menus=False, **camera):
+        """menus: kiểu vào trận chọn chế độ và độ khó bằng thẻ ở sảnh, rồi đi bộ tới bảng map giữ E để bỏ phiếu."""
         camera = {"pitch": 80.0, "dist": 100.0, **camera}
         super().__init__(clock, cash, seed=seed, **camera)
         self.clock, self.cash, self.bonus, self.drip, self.phase = clock, float(cash), bonus, drip, phase
@@ -87,9 +92,11 @@ class TdxGame(FakeCamera):
         self.before, self.ends, self.bad = clock.now(), 0.0, []
         self.history, self.lost = [], []
         self.offer, self.picked, self.agreed = list(MAPS[:4]), "", False    # các map đang đưa ra, lựa chọn, đã bấm READY/BEGIN
+        self.chose, self.quiet = [], 0.0
         self.played, self.deaf, self.rerolls = [], 0, 0     # [map, độ khó, ...] đã chơi; số cú bấm sẽ bị game bỏ qua
         self.luck = np.random.default_rng(seed + 100)
         self.last_click = None
+        self.menus, self.page, self.place, self.e_since = menus, 0, [0.0, 0.0], None
         rng = np.random.default_rng(seed)
         self.road = [(int(x), 560) for x in range(200, 1400, 40)] + [(1000, int(y)) for y in range(560, 1300, 40)]
         for a, b in zip(self.road, self.road[1:]):
@@ -128,7 +135,12 @@ class TdxGame(FakeCamera):
         now = self.clock.now()
         step, self.before = now - self.before, now
         self._apply()
-        if self.wasd and step > 0:      # đi bộ: hướng theo camera, 60 đơn vị mỗi giây
+        if self.phase == "map" and self.menus:
+            self.place[0] += 300 * step * (("d" in self.wasd) - ("a" in self.wasd))
+            self.place[1] = min(100, max(0, self.place[1] + 60 * step * (("w" in self.wasd) - ("s" in self.wasd))))
+            if self.e_since is not None and now - self.e_since > .5:
+                self.picked, self.e_since, self.quiet = self._board_ahead(), None, now + 1
+        elif self.wasd and step > 0:      # đi bộ: hướng theo camera, 60 đơn vị mỗi giây
             yaw = math.radians(self.yaw)
             dx = ("d" in self.wasd) - ("a" in self.wasd)
             dy = ("s" in self.wasd) - ("w" in self.wasd)
@@ -220,6 +232,8 @@ class TdxGame(FakeCamera):
         self._sync()
         if name in ("shift", "ctrl"):
             setattr(self, name, down)
+        if name == "e" and self.phase == "map" and self.menus:
+            self.e_since = self.clock.now() if down and self._board_ahead() else None
         if name in "wasd":
             (self.wasd.add if down else self.wasd.discard)(name)
         if not down or self.phase != "play":
@@ -256,15 +270,26 @@ class TdxGame(FakeCamera):
             self._click_match(x, y)
         elif self.deaf:
             self.deaf -= 1
+        elif self.phase == "lobby" and self.page:
+            for (name, _), (x0, y0, x1, y1) in zip(MENUS[self.page - 1][1], self._cards()):
+                if x0 < x < x1 and y0 < y < y1:
+                    self.chose.append(name)
+                    self.page += 1
+                    break
+            if self.page > len(MENUS):
+                self.page, self.phase = 0, "loading"
+                self.queue.append((self.clock.now() + self.travel, lambda: self._vote("map")))
+        elif self.phase == "lobby" and self.menus and math.dist((x, y), (77, 300)) < 30:
+            self.page = 1
         elif self.phase == "lobby" and math.dist((x, y), (77, 300)) < 30:
             self.phase = "loading"
             self.queue.append((self.clock.now() + self.travel, lambda: self._vote("map")))
         elif self.phase == "map":
             for name, cx in zip(self.offer, BOARDS):
-                if abs(x - cx) < 80 and 80 < y < 245:
+                if abs(x - cx) < 80 and 80 < y < 245 and not self.menus:
                     self.picked = "" if self.picked == name else name       # bấm lần nữa là rút phiếu
             if abs(x - 640) < 75 and abs(y - 599) < 18:
-                self._agree(lambda: self._vote("vote"))
+                self._agree(self._begin if self.menus else lambda: self._vote("vote"))
             elif abs(x - 720) < 70 and abs(y - 638) < 13 and not self.agreed:
                 self.offer, self.picked = list(self.luck.choice(MAPS, 4, replace=False)), ""
                 self.rerolls += 1
@@ -277,7 +302,20 @@ class TdxGame(FakeCamera):
         elif self.phase in ("win", "lose") and abs(x - 640) < 110 and abs(y - 525) < 20:
             self.phase = "lobby"
 
+    def _cards(self):
+        """Khung các thẻ của trang đang mở."""
+        rows = MENUS[self.page - 1][1]
+        if len(rows) < 6:
+            return [(640 - 133 * len(rows) + 266 * k, 250, 640 - 133 * len(rows) + 266 * k + 242, 640) for k in range(len(rows))]
+        return [(172 + 238 * k, 254, 392 + 238 * k, 522) for k in range(4)] + [(172, 540, 630, 690), (648, 540, 1106, 690)]
+
+    def _board_ahead(self):
+        """Bảng map đang đứng sát, rỗng nếu còn xa."""
+        near = [name for name, x in zip(self.offer, BOARDS) if abs(x - 640 - self.place[0]) < 75 and self.place[1] > 25]
+        return near[0] if near and self.clock.now() > self.quiet else ""
+
     def _vote(self, phase):
+        self.place, self.quiet = [0.0, 0.0], 0.0
         self.phase, self.picked, self.agreed = phase, "", False
 
     def _agree(self, then):
@@ -350,6 +388,18 @@ class TdxGame(FakeCamera):
         return 1280, 720, cv2.cvtColor(img, cv2.COLOR_BGR2BGRA).tobytes()
 
     def _draw_lobby(self, img):
+        if self.page:
+            title, cards = MENUS[self.page - 1]
+            write(img, title, 640, 206, 30, bold=1)
+            write(img, "BACK", 270, 206, 22, bold=1)
+            for (name, sub), (x0, y0, x1, y1) in zip(cards, self._cards()):
+                img[y0:y1, x0:x1] = cv2.resize(_card(name)[:40], (x1 - x0, y1 - y0)) // 3
+                cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), (200, 200, 200), 2)
+                wide = x1 - x0 > 300
+                write(img, name, x0 + 24 if wide else (x0 + x1) / 2, y0 + 34, 22, anchor="l" if wide else "m")
+                if sub:
+                    write(img, sub, (x0 + x1) / 2, y0 + 66, 14)
+            return
         write(img, "PLAY", 77, 300, 22, bold=1)
         write(img, "SHOP", 64, 350, 20, bold=1)
         write(img, "BATTLEPASS", 100, 400, 18, bold=1)
@@ -364,12 +414,18 @@ class TdxGame(FakeCamera):
     def _draw_map(self, img):
         write(img, "MAP VOTING", 640, 34, 14, bold=1)
         for name, x in zip(self.offer, BOARDS):
+            x = round(x - self.place[0])
+            if not 90 < x < 1190:
+                continue
             cv2.rectangle(img, (x - 80, 80), (x + 80, 245), (70, 50, 40), -1)
             write(img, "CREATOR: SOMEONE", x, 95, 11)
             write(img, name, x, 210, 17, bold=1)
             write(img, "HARD", x, 230, 13, (60, 120, 250))
             write(img, f"VOTES: {int(name == self.picked)}", x, 259, 13)
         self._draw_button(img, f"READY [{int(self.agreed)}/1]", 640, 599, 150, 36, 18)
+        if self.menus and self._board_ahead():
+            write(img, self._board_ahead().title(), 681, 446, 13, anchor="l")
+            write(img, "Vote", 681, 469, 16, anchor="l")
         self._draw_button(img, "OVERRIDE MAP", 565, 638, 140, 26, 13)
         self._draw_button(img, "CHANGE MAPS [0/1]", 720, 638, 142, 26, 13)
 
@@ -517,6 +573,8 @@ class FastReader(hud.Reader):
         self.bar = (500.0, 662.0, 1.0, 44.0) if view.towers is not None else None
         if not panel:
             view.panel = None
+        elif view.panel:
+            view.panel.seen = self._ready_in()      # nút kỹ năng ở đúng khung hình này, không phải lúc được hỏi
         return view
 
     def prices(self, img):
@@ -528,6 +586,9 @@ class FastReader(hud.Reader):
         return {m for text, until in self.game.said if until > now for w, m in words.items() if text.startswith(w)}
 
     def icons(self, img, panel):
+        return panel.seen
+
+    def _ready_in(self):
         tower = self.game.chosen
         if not tower or not LOADOUT[tower["slot"] - 1][4]:
             return {}
@@ -571,6 +632,9 @@ class Human:
 
     # ---- thao tác
     def down(self, name):
+        if name == "e" and self.game.phase == "map":
+            from tdxmacro.backend import frame
+            self.shots[self.clock.now()] = frame(self.game)
         self.note("key", name, True)
         self.game.key(name, True)
 
@@ -627,8 +691,11 @@ class Human:
         self.click(*self.at(pos), after=after)
 
 
-def record(game, play, settings, macro, fast=True):
-    """Cho “người chơi” chơi trận `play(human)` và ghi lại. Trả về (Recording, những gì đã báo ra)."""
+def record(game, play, settings, macro, fast=True, drag=0.0):
+    """Cho “người chơi” chơi trận `play(human)` và ghi lại. Trả về (Recording, những gì đã báo ra).
+
+    drag: máy chậm, mỗi lần đọc chữ cả vùng lớn mất chừng này giây và trong lúc đó không nhìn được gì mới.
+    """
     from tdxmacro.recording import Recording
     human, said, clock = Human(game), [], game.clock
     recording = Recording(macro, game, settings, human, clock=clock,
@@ -637,15 +704,22 @@ def record(game, play, settings, macro, fast=True):
         session = recording.session
         session.reader = session.learner.reader = FastReader(clock.now)
         session.reader.game = game
-    state = {"next": clock.now(), "on": True, "busy": False}
+    state, reads = {"next": clock.now(), "on": True, "busy": False}, [0]
+
+    def read(*args):
+        reads[0] += 1
+        return read_once(*args)
 
     def look(t):
         if state["on"] and not state["busy"] and t >= state["next"]:
             state["busy"] = True        # lúc căn camera thời gian vẫn trôi, đừng nhìn chồng lên nhau
             state["on"] = recording.look()
-            state.update(busy=False, next=clock.now() + recording.EVERY)
+            if reads[0] and drag > recording.SLOW:
+                recording._postpone = True
+            state.update(busy=False, next=clock.now() + recording.EVERY + (drag and .5) + drag * reads[0])
+            reads[0] = 0
     clock.hooks.append(look)
-    with mock.patch.object(vision, "read_lines", read_once):
+    with mock.patch.object(vision, "read_lines", read):
         play(human)
         human.wait(1)
         clock.hooks.remove(look)

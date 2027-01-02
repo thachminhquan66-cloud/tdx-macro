@@ -22,6 +22,12 @@ def _engine():
     return _ocr
 
 
+def warm_up():
+    """Nạp sẵn model đọc chữ, để lần nhìn đầu tiên không bị khựng."""
+    read_lines(np.zeros((64, 320, 3), np.uint8))
+    read_chars(np.zeros((24, 80, 3), np.uint8))
+
+
 def find_lines(img: np.ndarray, zoom=1.0) -> list[tuple]:
     """Khung (trái, trên, phải, dưới) của từng dòng chữ. Phóng to giúp thấy chữ nhỏ."""
     if img.size == 0:

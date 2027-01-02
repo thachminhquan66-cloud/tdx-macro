@@ -85,6 +85,7 @@ class InputListener:
     def __init__(self, backend, on_hotkey):
         self.backend, self.on_hotkey = backend, on_hotkey
         self.recording = False
+        self.entering = False           # chưa vào trận: phím E có thể là bỏ phiếu map nên cũng chụp hình lại
         self._events: list[tuple] = []
         self._shots: dict = {}          # lúc bấm chuột trái -> khung hình ngay trước cú bấm
         self._busy = math.inf           # lúc của cú bấm đang chụp hình dở
@@ -179,7 +180,7 @@ class InputListener:
             self._down.discard(name)
         else:
             return
-        self._add("key", name, down)
+        self._add("key", name, down, shoot=down and self.entering and name == "e")
 
     def _point(self, x, y):
         return self.backend.screen_to_ref(x, y) if self.backend.is_foreground() else None

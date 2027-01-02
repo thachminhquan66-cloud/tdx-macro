@@ -255,3 +255,35 @@ def test_click_waits_for_its_picture(listener):
     thread.join()
     events, shots = listener.take()
     assert [e[1] for e in events] == ["mouse"] and list(shots) == [events[0][0]]
+
+
+def test_loading_screen_is_not_a_match():
+    """Lúc đang tải, game hiện tạm dãy ô trụ với số liệu giả nhưng chưa có wave và đồng hồ."""
+    blank = np.zeros((720, 1280, 3), np.uint8)
+    assert not hud.match_open(hud.Hud(cash=10000, towers=2, limit=25), 0, blank)
+    assert hud.match_open(hud.Hud(timer=10, towers=0, limit=140), 0, blank)
+
+
+def test_stopping_reads_the_buttons_left(monkeypatch):
+    """Máy chậm: báo ngay, không đọc chữ trên nút trong lúc ghi; bấm dừng thì thôi nhận thao tác rồi mới đọc nốt."""
+    from tdxmacro.recording import Recording
+    game, said, order = TdxGame(FakeClock(), phase="lobby"), [], []
+    listener = SimpleNamespace(begin=lambda: None, end=lambda: order.append("end"), take=lambda now: ([], {}))
+    recording = Recording(still_macro(), game, SETTINGS, listener, lambda kind, value: said.append((kind, value)))
+    learner = recording.session.learner
+    looks = []
+
+    def look():
+        looks.append(1)
+        if len(looks) == 3:
+            recording.stop()
+        time.sleep(.03)
+        return True
+    monkeypatch.setattr(recording, "SLOW", .01)
+    monkeypatch.setattr(recording, "EVERY", .01)
+    monkeypatch.setattr(recording.session, "look", look)
+    monkeypatch.setattr(learner, "read_button", lambda look=True: (order.append("read"), learner.pressed.pop(0)))
+    learner.pressed = [SimpleNamespace(at=-9, later=None)] * 2
+    recording.run()
+    assert order[:3] == ["end", "read", "read"] and len(looks) == 3
+    assert any(kind == "odd" and "CHẬM" in text for kind, text in said) and said[-1] == ("finished", "")

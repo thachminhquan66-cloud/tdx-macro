@@ -140,6 +140,7 @@ STEP_TYPES: dict[str, Spec] = {
               hint="Nút đã nhận khi nó biến mất hoặc số phiếu trên nút tăng lên")) + _wait_fields(60)),
     "pick_map": Spec("Chọn map", (
         Field("text", "Tên map", "str", "", hint="Lượt này không có map đó thì macro bấm CHANGE MAPS để đổi lượt"),
+        Field("walk", "Đi tới bảng map rồi giữ E để bỏ phiếu", "bool", True, hint="Tắt thì click thẳng vào bảng map"),
         _X, _Y) + _wait_fields(120, "stop")),
     "pick_mode": Spec("Chọn độ khó", (
         Field("image", "Hình trên thẻ độ khó", "image", ""),
@@ -396,7 +397,8 @@ def problems(macro: dict) -> list[str]:
         if t["type"] == "spam" and not t["points"] and not t["keys"]:
             out.append(f"Tác vụ “{t['name']}”: chưa có phím hay điểm click")
     if not macro["steps"] and not any(t["enabled"] for t in macro["tasks"]):
-        out.append("Macro chưa có bước hay tác vụ nào đang bật")
+        out.append("Chỉ có phần “Vào trận”, chưa có thao tác nào trong trận. Hãy ghi lại: đợi thấy chữ “Chơi thôi!” rồi mới "
+                   "đặt trụ" if macro["intro"] else "Macro chưa có bước hay tác vụ nào đang bật")
     return out
 
 

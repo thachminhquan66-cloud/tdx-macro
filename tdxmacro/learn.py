@@ -13,6 +13,8 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from . import hud, model, vision
 from .backend import frame
 from .camera import STILL, Locator, View, motion
@@ -58,6 +60,45 @@ def text_at(img, x, y, board=False) -> str:
         if mine:
             best = min(best, (off, text))
     return next((name for name in BUTTONS if alike(name, best[1]) >= .75), best[1])
+
+
+def card_at(lines, img, x, y) -> str:
+    """Tên thẻ vừa bấm ở các màn "Choose a ..." của sảnh (Solo, Survival, Easy...), rỗng nếu không phải màn đó.
+
+    Tên nằm ở đầu thẻ, cách chỗ bấm khá xa, và có thẻ rộng thẻ hẹp nên phải tìm đường viền ngăn giữa hai thẻ.
+    """
+    title = next((box for box, text, _ in lines if re.match(r"CHOOSE ?A", text.upper())), None)
+    if title is None:
+        return ""
+    names = sorted((line for line in lines if line[0][1] > title[3] and len(re.sub(r"[\W\d_]", "", line[1])) >= 3
+                    and title[0] - 350 < line[0][0] < title[2] + 350), key=lambda line: line[0][1])
+    rows = []
+    for line in names:      # dòng phụ ngay dưới tên ("Private Lobby") nằm gần, hàng thẻ kế tiếp thì nằm xa
+        if not rows or line[0][1] - rows[-1][0][0][1] > 90:
+            rows.append([])
+        if line[0][1] - (rows[-1] or [line])[0][0][1] < 18:
+            rows[-1].append(line)
+    row = next((sorted(r) for r in reversed(rows) if r[0][0][1] - 30 < y), None)
+    if not row:
+        return ""
+    top = round(row[0][0][1])
+    gray = img[top:top + 120].mean(axis=2)
+    edge = np.percentile(np.abs(gray[:, 2:] - gray[:, :-2]), 30, axis=0)
+    for line, after in zip(row, row[1:]):
+        a, b = round(line[0][2]) + 3, round(after[0][0]) - 3
+        if b - a > 4 and x < a + int(edge[a:b].argmax()):
+            return line[1].strip()
+    return row[-1][1].strip()
+
+
+def vote_prompt(lines) -> str:
+    """Tên map trên lời nhắc "[E] Vote" khi đứng gần bảng map, rỗng nếu không thấy."""
+    for (x0, y0, _, _), text, _ in lines:
+        if re.sub(r"\W", "", text).upper() == "VOTE":
+            above = [(y0 - b[1], name) for b, name, _ in lines if 8 < y0 - b[1] < 45 and abs(b[0] - x0) < 25]
+            if above:
+                return min(above)[1].strip().upper()
+    return ""
 
 
 def _one_color(img, y, a, b) -> bool:
@@ -107,7 +148,19 @@ def _around(img, x, y):
     return img[max(0, y - 20):y + 20, max(0, x - 48):x + 48].copy()
 
 
+@dataclass(eq=False)
+class Pressed:
+    """Một nút bấm ngoài trận (hoặc phím E trước bảng map) đã chụp hình, chờ lúc rảnh mới đọc chữ."""
+    at: float
+    x: int
+    y: int
+    img: np.ndarray
+    vote: bool = False
+    later: np.ndarray | None = None     # vùng quanh nút một lúc sau khi bấm
+
+
 class Learner:
+    MOST = 60           # số khung hình chờ đọc tối đa, mỗi khung gần 3 MB
     WAIT = 2.5          # chờ màn hình xác nhận một thao tác tối đa (giây)
 
     def __init__(self, settings, reader, locator=None, say=None):
@@ -129,7 +182,7 @@ class Learner:
         self.costs: dict[int, int] = {}         # ô trụ -> giá đặt
         self.raw: list[tuple] = []              # thao tác không hiểu được, giữ nguyên
         self.buttons: dict[float, dict] = {}    # lúc click -> bước bấm nút đã hiểu
-        self.checks: list[tuple] = []           # [(lúc click, x, y)] chờ xem nút có biến mất không
+        self.pressed: list[Pressed] = []        # nút đã bấm mà chưa đọc chữ
         self.shots: dict[float, object] = {}    # lúc click -> khung hình, chỉ giữ vài giây
         self.snaps: dict[float, object] = {}    # lúc click -> ảnh nhỏ quanh chỗ click không hiểu được
         self.view, self.img, self.said = Hud(), None, set()
@@ -146,6 +199,7 @@ class Learner:
         self.selling: list[tuple] = []          # [(lúc bấm, trụ)]
         self.aimed = -math.inf                  # lần cuối đổi chế độ ngắm
         self.casting: list | None = None        # [lúc bấm, bước, cú click sau đó]
+        self.early: list[tuple] = []            # [(lúc bấm, kỹ năng)] bấm khi chưa kịp thấy bảng của trụ vừa chọn
         self.unsaid: list[Move] = []            # bước đã hiểu nhưng chưa báo
         self._panel: Panel | None = None        # bảng ở lần nhìn trước
         self._priced = (-math.inf, 0)
@@ -187,6 +241,7 @@ class Learner:
 
     def finish(self) -> tuple[list[dict], list[dict]]:
         """(các bước trước khi vào trận, các bước trong trận)."""
+        self.read_buttons()
         self._judge_late(math.inf)
         moves, snaps = self._steps(), self._pictures()
         start = min([m[0] for m in moves[:1]] + [e[0] for e in self.track.log[:1]], default=math.inf)
@@ -208,7 +263,20 @@ class Learner:
                 step["delay"] = round(min(gap, 1.5) if begin in self.buttons else gap, 3)
             last = end if last is None else max(last, end)
             (before if begin < start else during).append(step)
+            step["_raw"] = begin not in self.buttons
+        before = self._without_walk(before)
+        for step in before + during:
+            del step["_raw"]
         return self._last_choices(before), during
+
+    @staticmethod
+    def _without_walk(steps) -> list[dict]:
+        """Đã hiểu là bỏ phiếu map thì bỏ mấy thao tác đi lại và xoay camera quanh đó: lúc chơi lại macro tự đi tới bảng."""
+        vote = next((i for i, s in enumerate(steps) if s["type"] == "pick_map" and s["walk"]), None)
+        if vote is None:
+            return steps
+        start = max((i for i in range(vote) if not steps[i]["_raw"]), default=-1)
+        return [s for i, s in enumerate(steps) if i <= start or not s["_raw"] or s["type"] == "click"]
 
     @staticmethod
     def _last_choices(steps) -> list[dict]:
@@ -265,6 +333,12 @@ class Learner:
             self.unsaid.append(move)
         return move
 
+    def open(self, now):
+        """Trận vừa mở: từ giờ đặt trụ được."""
+        self.ready, self.opened = True, now
+        if self.view.towers is not None:
+            self._count(now, self.view.towers)
+
     def _announce(self, now):
         """Báo những bước vừa hiểu. Trụ mới đặt thì đợi bảng trụ hiện ra để gọi đúng tên."""
         while self.unsaid:
@@ -292,8 +366,9 @@ class Learner:
         for event in events:
             self._input(event)
         self._see(now, view, messages, img)
-        if self.checks and img is not None:
-            self._check_buttons(now, img)
+        for p in self.pressed:
+            if p.later is None and img is not None and now - p.at > 1.5:
+                p.later = img[max(0, p.y - 150):p.y + 150, max(0, p.x - 200):p.x + 200].copy()
         self.shots = {t: shot for t, shot in self.shots.items() if t > now - 10}
 
     def _input(self, event):
@@ -322,14 +397,21 @@ class Learner:
             return True
         if name in MOVE_KEYS:
             return self.tracking    # đi lại, xoay camera: đã tính vào toạ độ
+        if not self.ready and name == "e" and at in self.shots:
+            self._keep(Pressed(at, 640, 360, self.shots[at], vote=True))
         if not self.playing:
             return False
+        placing = any(c.slot and not c.shift for c in self.clicks)     # vừa click đặt, có thể trụ đã lên mà chưa kịp thấy
+        if placing and self.slot and (name in self.abilities or self.paths.get(name) == "top"):
+            self.slot, self.slot_at = 0, at     # phím chỉ có tác dụng với trụ đã đặt, nên tay không còn cầm trụ
         if name in "123456":
             self._take(at, int(name))
         elif name == self.cancel_key:
             self.slot, self.slot_at = 0, at
         elif name == "r" and self.slot:
             self.turns += 1
+            if placing and name in self.paths:
+                self.presses.append((at, self.paths[name], "ctrl" in self.held))
         elif name in self.paths:
             self.presses.append((at, self.paths[name], "ctrl" in self.held))
         elif name == self.sell_key:
@@ -354,7 +436,8 @@ class Learner:
         if button != "left":
             return self.tracking    # chuột phải chỉ để xoay camera
         if not self.playing:
-            self._press_button(at, x, y)
+            if at in self.shots:
+                self._keep(Pressed(at, x, y, self.shots[at]))
             return False
         slot = self.reader.slot_at(x, y)
         if slot:
@@ -380,19 +463,42 @@ class Learner:
             self.clicks.append(click)
             if self.casting and at - self.casting[0] < 8 and self.casting[2] is None:
                 self.casting[2] = click
-            if not self.slot:
+            if not self.slot and not (self.early and at - self.early[-1][0] < 1.5):     # không phải chọn chỗ cho kỹ năng
                 self.picking = click
         return True
 
-    def _press_button(self, at, x, y):
-        """Cú click ngoài trận: nhớ đã bấm nút gì, để lần sau tìm lại được dù nó nằm chỗ khác."""
-        img = self.shots.get(at)
-        if img is None:
+    def _keep(self, pressed):
+        if len(self.pressed) < self.MOST:
+            self.pressed.append(pressed)
+
+    def read_buttons(self, limit=math.inf):
+        """Đọc hết các nút còn chờ, tối đa `limit` giây; quá giờ thì số còn lại chỉ nhớ hình."""
+        end = time.perf_counter() + limit
+        while self.pressed:
+            self.read_button(look=time.perf_counter() < end)
+
+    def read_button(self, look=True):
+        """Xem nút bấm lâu nhất là nút gì, để lần sau tìm lại được dù nó nằm chỗ khác. look=False: chỉ nhớ hình."""
+        p = self.pressed.pop(0)
+        at, x, y, img = p.at, p.x, p.y, p.img
+        if p.vote:
+            area = img[int(img.shape[0] * .35):int(img.shape[0] * .85), int(img.shape[1] * .3):int(img.shape[1] * .75)]
+            if look and (name := vote_prompt(vision.read_lines(area))):
+                self.buttons[at] = model.new_step("pick_map", text=name, walk=True)
+                self.say(f"Bỏ phiếu map “{name}”")
             return
-        scene, text = hud.read_scene(img), text_at(img, x, y)
+        scene, text, card = hud.Scene(), "", ""
+        if look:
+            h, w = img.shape[:2]
+            lines = vision.read_lines(img)
+            scene, card = hud.scene_of(lines, w), card_at(lines, img, x, y)
+            text = text_at(img, x, y)
         begin = scene.buttons.get("begin")
-        if scene.kind == "map" and text not in BUTTONS and (name := text_at(img, x, y, board=True)):
-            step = model.new_step("pick_map", text=name, x=x, y=y)
+        if card:
+            step = model.new_step("click_text", text=card, x=x, y=y, timeout=120, verify=True)
+            self.say(f"Chọn “{card}”")
+        elif scene.kind == "map" and text not in BUTTONS and (name := text_at(img, x, y, board=True)):
+            step = model.new_step("pick_map", text=name, walk=False, x=x, y=y)
             self.say(f"Chọn map “{name}”")
         elif begin and text not in BUTTONS and abs(x - begin[0]) < 230 and y < begin[1]:
             # Tên độ khó vẽ đè lên hình nên OCR đọc không chắc, nhưng hình trên thẻ thì luôn giống nhau.
@@ -402,26 +508,20 @@ class Learner:
         elif text:
             step = model.new_step("click_text", text=text, x=x, y=y, timeout=120, verify=True)
             self.say(f"Bấm nút “{text}”")
-        elif not self.ready and not vision.is_flat(snap := _around(img, x, y)):
+        elif not vision.is_flat(snap := _around(img, x, y)):
             step = model.new_step("click_image", image=vision.encode_photo(snap, 90), timeout=120)
             self.say("Bấm một nút không có chữ, đã nhớ hình")
         else:
             return
         self.buttons[at] = step
-        if "verify" in step and text not in BUTTONS:
-            self.checks.append((at, x, y))
-
-    def _check_buttons(self, now, img):
-        """Một lúc sau khi bấm mà nút vẫn nằm yên đó thì lúc chơi lại chỉ bấm một lần."""
-        for check in [c for c in self.checks if now - c[0] > 1.5]:
-            self.checks.remove(check)
-            at, x, y = check
-            step = self.buttons[at]
+        if look and "verify" in step and not card and text not in BUTTONS and p.later is not None:
+            # Một lúc sau khi bấm mà nút vẫn nằm yên đó thì lúc chơi lại chỉ bấm một lần.
+            lx, ly = min(x, 200), min(y, 150)
             if step["type"] == "click_text":
-                stays = alike(text_at(img, x, y), step["text"]) > .8
+                stays = alike(text_at(p.later, lx, ly), step["text"]) > .8
             else:
-                area = (max(0, x - 60), max(0, y - 32), 120, 64)
-                stays = vision.find(img, vision.decode_image(step["image"]), area) is not None
+                area = (max(0, lx - 60), max(0, ly - 32), 120, 64)
+                stays = vision.find(p.later, vision.decode_image(step["image"]), area) is not None
             if stays:
                 step["verify"] = False
 
@@ -439,14 +539,31 @@ class Learner:
         """Các nút kỹ năng của trụ đang chọn ở lần nhìn vừa rồi."""
         return self.reader.icons(self.img, self.view.panel) if self.view.panel and self.img is not None else {}
 
+    def _choosing(self, at) -> bool:
+        """Vừa click đặt hay chọn trụ mà chưa thấy kết quả: chưa biết phím bấm sau đó là cho trụ nào."""
+        return self.picking is not None or any(c.slot and c.at < at for c in self.clicks)
+
     def _cast(self, at, which):
-        if self.current is None:
+        if self.current is None or self._choosing(at):
+            self.early.append((at, which))
             return
         icons = self._icons()
         if self.view.panel and icons.get(which, 1) is not None:
             return      # trụ không có kỹ năng này, hoặc đang hồi chiêu: bấm không có tác dụng
         move = self._emit(at, "ability", self.current, which=which)
         self.casting = [at, move, None]
+
+    def _cast_early(self, now, messages):
+        """Giờ đã biết đang chọn trụ nào: xét lại các phím kỹ năng bấm trước đó."""
+        for cast in self.early[:]:
+            at, which = cast
+            if self.current and self.view.panel and (not self._choosing(at) or now - at > 2):
+                self.early.remove(cast)
+                if which in self._icons() and "cooldown" not in messages | self.said:
+                    move = self._emit(at, "ability", self.current, which=which)
+                    self.casting = [at, move, next((c for c in self.clicks if c.at > at), None)]
+            elif now - at > self.WAIT:
+                self.early.remove(cast)
 
     # ---------------------------------------------------------------- những gì màn hình cho thấy
     def _see(self, now, view, messages, img):
@@ -455,11 +572,12 @@ class Learner:
             self.cash = [c for c in self.cash if now - c[0] < 12] + [(now, view.cash)]
         if view.towers is not None:
             self.seen_bar = now
-            self._prices(now, img)
             if now - self.slot_at > .35 and view.selected != self.slot:
                 self.slot, self.turns = view.selected, 0
                 self.last_slot = view.selected or self.last_slot
-            self._count(now, view.towers)
+            if self.ready:      # số trụ lúc game còn đang tải là số giả
+                self._prices(now, img)
+                self._count(now, view.towers)
         self.clicks = [c for c in self.clicks if now - c.at < self.WAIT]
         self.presses = [p for p in self.presses if now - p[0] < self.WAIT]
         self._judge_late(now - 2)
@@ -467,7 +585,10 @@ class Learner:
         self._look_panel(now, view.panel)
         self._watch_cast(now, messages)
         self._announce(now)
-        self.view, self.img, self.said = view, img, messages
+        said, self.view, self.img = self.said, view, img
+        if self.early:
+            self._cast_early(now, messages | said)
+        self.said = messages
 
     def _prices(self, now, img):
         at, tries = self._priced
@@ -702,7 +823,7 @@ class Session:
         view = self.reader.read(img)
         if view.visible:
             self._shown, self.scene = now, hud.Scene()
-        elif now - self._shown > 1 and now - self._looked > 1.5:
+        elif learner.ready and now - self._shown > 1 and now - self._looked > 1.5:
             self._looked, self.scene = now, hud.read_scene(img)
         if learner.tracking:
             for e in events:    # đang xoay, zoom hay đi lại thì theo sát từng khung hình
@@ -715,5 +836,5 @@ class Session:
         messages = self.reader.messages(img) if now - self._acted < 1.5 and view.visible else set()
         learner.update(now, view, messages, events, img)
         if not learner.ready and hud.match_open(view, learner.track.wave, img):
-            learner.ready, learner.opened = True, now
+            learner.open(now)
         return not self.scene.ended

@@ -169,7 +169,9 @@ def scene_of(lines: list[tuple], width: int) -> Scene:
 
 def match_open(view: Hud, wave: int, img: np.ndarray) -> bool:
     """Đã vào trận và đặt trụ được chưa, kể cả lúc còn đếm ngược trước wave 1."""
-    return bool(wave) or view.towers is not None and read_scene(img).kind not in ("vote", "map")
+    # Lúc đang tải, game hiện tạm một dãy ô trụ với số liệu giả, nhưng chưa có wave và đồng hồ.
+    begun = view.towers is not None and (view.wave is not None or view.timer is not None)
+    return bool(wave) or begun and read_scene(img).kind not in ("vote", "map")
 
 
 # Dòng thông báo của game dưới đồng hồ -> ý nghĩa.

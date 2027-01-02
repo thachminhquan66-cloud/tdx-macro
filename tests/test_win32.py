@@ -220,6 +220,12 @@ def test_swap_running_exe(tmp_path):
         process.wait()
 
 
+def test_stays_awake():
+    """Windows chấp nhận nâng mức ưu tiên và tắt chế độ tiết kiệm CPU cho ứng dụng."""
+    assert win32.stay_awake()
+    assert win32.kernel32.GetPriorityClass(win32.w.HANDLE(win32.kernel32.GetCurrentProcess())) == 0x8000
+
+
 def test_close_game(window):
     window.close_game()
     assert not Win32Backend(TITLE).find()

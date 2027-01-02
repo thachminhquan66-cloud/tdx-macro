@@ -19,7 +19,7 @@ Windows SmartScreen có thể cảnh báo vì file chưa có chữ ký số. Fil
 1. Mở TDX ở chế độ cửa sổ, đứng ở sảnh. Ứng dụng tự đưa vùng game về 1280×720 ở góc trên trái.
 2. Bấm **Tạo mới**, rồi nhấn **F9** để ghi.
 3. Vào trận như bình thường: chọn map, chọn độ khó, bấm BEGIN.
-4. Lúc trận vừa mở, macro tự căn camera trong vài giây. Đợi tiếng bíp và chữ "Chơi thôi!" trên thanh tiêu đề của game.
+4. Lúc trận vừa mở, macro tự căn camera trong vài giây. Chưa đặt trụ vội, đợi tiếng bíp và chữ "Chơi thôi!" trên thanh tiêu đề của game.
 5. Chơi thắng trận đó. Đi lại, xoay, zoom camera đều được. Trận kết thúc thì macro tự dừng ghi.
 6. Nhấn **F10** để macro chơi lại, **F10** lần nữa để dừng ngay. Đang đứng ở sảnh, ở màn chọn map, màn chọn độ khó hay đã vào trận đều được.
 
@@ -45,10 +45,11 @@ Lúc ghi, mỗi phím và cú click được đối chiếu với những gì hi
 | Ngắm, kỹ năng, bán, skip | Nhìn bảng trụ và hộp skip để biết đã xong chưa. Kỹ năng đang hồi thì chờ |
 | Trụ bị phá | Thấy số trụ giảm thì tìm trụ bị mất, đặt lại và nâng lại đúng cấp |
 | Camera | Đưa góc nhìn về đúng lúc ghi trước khi đặt trụ, đo lại trong trận và tự căn khi lệch. Trụ ở xa thì macro đi bộ tới gần |
-| Vào trận | Tìm nút theo chữ, thẻ độ khó theo hình. Nhìn số phiếu để biết game đã nhận cú bấm chưa |
+| Vào trận | Tìm nút theo chữ, thẻ độ khó theo hình. Tự đi bộ tới đúng bảng map rồi giữ E để bỏ phiếu. Nhìn số phiếu để biết game đã nhận cú bấm chưa |
 
 ## Khi macro làm sai
 
+- Thấy báo **MÁY QUÁ CHẬM** lúc đang ghi thì tắt bớt ứng dụng (quay màn hình, trình duyệt) hoặc giảm đồ hoạ Roblox rồi ghi lại, vì trận đó dễ bị ghi sót.
 - Bước nào macro chưa chắc thì cột **Ghi chú** có chữ "Xem lại". Nhấp đúp vào dòng đó để sửa.
 - Dòng chữ trên thanh tiêu đề của game và dòng trạng thái trong ứng dụng cho biết macro đang đọc được gì. Nếu wave, tiền hay số trụ sai so với trong game thì đó là chỗ hỏng.
 - Bấm **Gói báo lỗi** để lưu nhật ký, ảnh chụp và macro của 3 lần ghi/chạy gần nhất thành một file zip, rồi gửi kèm một câu mô tả. Ảnh có thể thấy tên người chơi và khung chat, nên chỉ gửi cho người tin được. Link server riêng và tên tác giả không nằm trong gói.

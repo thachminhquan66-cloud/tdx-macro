@@ -89,6 +89,8 @@ for _name, _res, *_args in (
     ("DeleteDC", w.BOOL, w.HDC),
 ):
     _sig(gdi32, _name, _res, *_args)
+_sig(kernel32, "GetCurrentProcess", w.HANDLE)
+_sig(kernel32, "SetPriorityClass", w.BOOL, w.HANDLE, w.DWORD)
 _sig(kernel32, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
 _sig(kernel32, "CloseHandle", w.BOOL, w.HANDLE)
 _sig(kernel32, "QueryFullProcessImageNameW", w.BOOL, w.HANDLE, w.DWORD, w.LPWSTR,
@@ -122,11 +124,31 @@ def _exe_name(hwnd) -> str:
         kernel32.CloseHandle(handle)
 
 
+class _Throttling(ctypes.Structure):
+    _fields_ = [("version", w.ULONG), ("control", w.ULONG), ("state", w.ULONG)]
+
+
+def stay_awake() -> bool:
+    """Xin Windows đừng bóp CPU khi ứng dụng nằm sau Roblox. True nếu được.
+
+    Mức ưu tiên chỉ hơn thường một bậc, và phần đọc chữ chỉ dùng một nhân nên game không bị giành hết CPU.
+    """
+    me = kernel32.GetCurrentProcess()
+    raised = kernel32.SetPriorityClass(me, 0x8000)      # ABOVE_NORMAL_PRIORITY_CLASS
+    off = _Throttling(1, 1, 0)      # tắt chế độ tiết kiệm (EcoQoS) mà Windows 11 áp lên cửa sổ nằm sau
+    try:
+        kernel32.SetProcessInformation(w.HANDLE(me), 4, ctypes.byref(off), ctypes.sizeof(off))
+    except AttributeError:          # Windows quá cũ thì không có chế độ này
+        pass
+    return bool(raised)
+
+
 class Win32Backend:
     available = True
 
     def __init__(self, title="Roblox", background=False):
         self.title, self.background = title, background
+        self.stay_awake = stay_awake
         self.ref = (1280, 720)
         self.hwnd = None
         self._pos = (0, 0)      # vị trí chuột ảo khi chạy ngầm

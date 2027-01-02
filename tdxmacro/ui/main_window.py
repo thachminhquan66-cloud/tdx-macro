@@ -861,6 +861,8 @@ class MainWindow(QMainWindow):
         if self.game.available:
             self.listener = InputListener(self.game, self.bridge.hotkey.emit)
             self.listener.start()
+            self.game.stay_awake()
+            Job(lambda _: vision.warm_up(), self).start()
         else:
             self.log("Máy này không phải Windows: chỉ soạn được macro, không ghi hay chạy được.")
 
