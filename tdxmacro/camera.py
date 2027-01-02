@@ -162,14 +162,28 @@ def ui_mask(before: np.ndarray, after: np.ndarray) -> np.ndarray:
     return cv2.resize(cv2.dilate(strokes, np.ones((17, 17), np.uint8)), (320, 180), interpolation=cv2.INTER_NEAREST)
 
 
+def _even(gray: np.ndarray, reach: int) -> np.ndarray:
+    """San đều sáng tối theo từng vùng: map của TDX lúc mới mở thì tối rồi đèn mới bật, có sương và đèn chớp, nhưng nét của
+    nhà cửa, thùng hàng thì vẫn vậy.
+    """
+    gray = gray.astype(np.float32)
+    mean = cv2.blur(gray, (reach, reach))
+    spread = np.sqrt(np.maximum(cv2.blur(gray * gray, (reach, reach)) - mean * mean, 0))
+    return np.clip(128 + 48 * (gray - mean) / (spread + 4), 0, 255).astype(np.uint8)
+
+
 class View:
-    """Ảnh một góc nhìn kèm các điểm đặc trưng để so với ảnh khác."""
-    _orb = None
+    """Ảnh một góc nhìn kèm các điểm đặc trưng để so với ảnh khác.
+
+    Dò bằng hai cách rồi gộp lại, vì mỗi cách hỏng ở một chỗ: ORB chịu được camera nghiêng, zoom, đi xa nhưng map đổi ánh
+    sáng là mất dấu; AKAZE trên ảnh đã san sáng thì ngược lại.
+    """
+    # AKAZE: (cỡ ảnh để dò, độ nhạy, bề rộng vùng san sáng). Dò kỹ chậm gấp ba, để dành cho lúc dò nhanh không ra.
+    QUICK, FINE = (.5, 4e-4, 33), (1, 1e-3, 61)
+    MOST = 3000         # số điểm giữ lại của mỗi cách
 
     def __init__(self, img: np.ndarray, mask: np.ndarray | None = None, hide=None):
         """mask: phần UI cố định. hide: (x, y, rộng, cao) của bảng trụ đang mở."""
-        if View._orb is None:
-            View._orb = cv2.ORB_create(1500, fastThreshold=8)
         h, w = img.shape[:2]
         allowed = np.zeros((h, w), np.uint8)
         allowed[int(h * .1):int(h * .86), int(w * .04):int(w * .96)] = 255  # mép màn hình luôn nhiều UI
@@ -178,19 +192,44 @@ class View:
         if hide:
             x, y, wide, tall = hide
             allowed[max(0, y - 8):y + tall + 8, max(0, x - 8):x + wide + 8] = 0
-        self.size = (w, h)
-        self.points, self.codes = View._orb.detectAndCompute(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), allowed)
+        self.size, self._gray, self._allowed = (w, h), cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), allowed
+        self._found = {}
 
-    def locate(self, other: View, tilt=False) -> Pose | None:
+    def _look(self, detector, scale=1.0, reach=0) -> tuple[np.ndarray, np.ndarray]:
+        size = tuple(round(n * scale) for n in self.size)
+        gray = cv2.resize(self._gray, size, interpolation=cv2.INTER_AREA)
+        points, codes = detector.detectAndCompute(_even(gray, reach) if reach else gray,
+                                                  cv2.resize(self._allowed, size, interpolation=cv2.INTER_NEAREST))
+        best = np.argsort([-p.response for p in points])[:self.MOST]
+        spots = np.float32([points[i].pt for i in best]).reshape(-1, 2)
+        return (spots + .5) / scale - .5, codes if codes is None else codes[best]
+
+    def features(self, fine=False) -> tuple:
+        """Mỗi cách dò cho một cặp (toạ độ các điểm đặc trưng, mã của chúng)."""
+        if fine not in self._found:
+            orb = self._found[not fine][0] if self._found else self._look(cv2.ORB_create(1500, fastThreshold=8))
+            scale, threshold, reach = self.FINE if fine else self.QUICK
+            self._found[fine] = orb, self._look(cv2.AKAZE_create(threshold=threshold), scale, reach)
+        return self._found[fine]
+
+    @property
+    def detail(self) -> int:
+        """Ảnh có bao nhiêu điểm để bám vào."""
+        return sum(len(spots) for spots, _ in self.features())
+
+    def locate(self, other: View, tilt=False, fine=False) -> Pose | None:
         """Góc nhìn của `other` so với ảnh này, None nếu không nhận ra. tilt: chấp nhận cả khi góc dọc khác nhau."""
-        if self.codes is None or other.codes is None or len(other.codes) < 2 or len(self.codes) < 2:
+        src, dst = [], []
+        for (mine, codes), (theirs, others) in zip(self.features(fine), other.features(fine)):
+            if min(len(mine), len(theirs)) < 2:
+                continue
+            for near in cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(codes, others, k=2):
+                if len(near) == 2 and near[0].distance < 0.8 * near[1].distance:
+                    src.append(mine[near[0].queryIdx])
+                    dst.append(theirs[near[0].trainIdx])
+        if len(src) < MIN_INLIERS:
             return None
-        pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(self.codes, other.codes, k=2)
-        good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < 0.8 * p[1].distance]
-        if len(good) < MIN_INLIERS:
-            return None
-        src = np.float32([self.points[m.queryIdx].pt for m in good])
-        dst = np.float32([other.points[m.trainIdx].pt for m in good])
+        src, dst = np.float32(src), np.float32(dst)
         cv2.setRNGSeed(7)
         found = _fit_level(src, dst, self.size)
         matrix, used, lean = found or (None, None, 0.0)
@@ -200,7 +239,7 @@ class View:
             # Góc dọc khác nhau thì cần phép chiếu đầy đủ; chỉ dùng khi nó giải thích được thêm hẳn nhiều điểm.
             if full is not None and kept.sum() > 1.25 * inliers + 10:
                 matrix, used, inliers, lean = full / full[2, 2], kept, int(kept.sum()), 0.0
-        if inliers < MIN_INLIERS or inliers < 0.2 * len(good):
+        if inliers < MIN_INLIERS or inliers < 0.2 * len(src):
             return None
         # Bản đồ thật khớp ở nhiều nơi; một cụm chữ UI sót lại chỉ khớp ở một góc.
         for side in (src, dst):
@@ -234,9 +273,12 @@ class Locator:
         view = View(unstretch(img, stretch), self.mask, hide)
         recent = list(range(len(self.marks) - 1, 0, -1))
         skip = 4 * self.lost % max(1, len(recent))      # đang lạc thì mỗi lần thử sang một nhóm mốc khác
-        for i in list(dict.fromkeys((0, self.last, *recent[skip:], *recent[:skip])))[:6]:
+        tries = [(i, False) for i in list(dict.fromkeys((0, self.last, *recent[skip:], *recent[:skip])))[:6]]
+        if self.lost % 4 == 0:      # map vừa bật đèn hay đổi trời thì phải dò kỹ mới ra; lạc hẳn thì lâu lâu mới dò một lần
+            tries += [(i, True) for i, _ in tries[:2]]
+        for i, fine in tries:
             mark, base, usual = self.marks[i]
-            step = mark.locate(view, self.tilt)
+            step = mark.locate(view, self.tilt, fine)
             if step is None:
                 continue
             matrix, self.lost = step.matrix @ base, 0
@@ -245,7 +287,7 @@ class Locator:
             # Khớp còn ít: bản đồ đã nhiều trụ hơn, hoặc camera đã đi khá xa mốc này. Đặt mốc mới tại đây.
             if 2 * MIN_INLIERS <= step.inliers < 0.5 * usual:
                 self.last = len(self.marks)
-                self.marks.append((view, self.pose.matrix, min(len(view.points) * .6, 2 * step.inliers)))
+                self.marks.append((view, self.pose.matrix, min(view.detail * .6, 2 * step.inliers)))
                 if len(self.marks) > self.MOST:
                     del self.marks[1]
                     self.last -= 1
@@ -269,7 +311,8 @@ def between_pictures(old, old_mask, new, new_mask) -> np.ndarray | None:
         still = ui_mask(old, new)
         tries.insert(0, [still if mask is None else mask for mask in masks])
     for a, b in tries:
-        pose = View(old, a).locate(View(new, b), tilt=True)
+        before, after = View(old, a), View(new, b)
+        pose = before.locate(after, tilt=True) or before.locate(after, tilt=True, fine=True)
         if pose is not None:
             return pose.matrix
     return None
@@ -574,6 +617,6 @@ class Calibrator:
         """Chạy chuỗi chuẩn hoá và trả về ảnh chuẩn + mặt nạ UI để lưu vào macro."""
         self.settle(hold=1.0, timeout=10)
         after, mask = self._split_ui()
-        if len(View(after, mask).points) < MIN_FEATURES:
+        if View(after, mask).detail < MIN_FEATURES:
             raise RuntimeError("góc nhìn có quá ít chi tiết để nhận lại, hãy phóng to bớt")
         return {"reference": vision.encode_photo(after, 88), "ui_mask": vision.encode_image(mask)}

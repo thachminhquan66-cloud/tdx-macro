@@ -7,7 +7,7 @@ import pytest
 
 from fake_game import MONEY, FakeCamera, FakeClock
 from tdxmacro import compass, model, storage
-from tdxmacro.camera import View, ui_mask
+from tdxmacro.camera import Locator, View, ui_mask
 from tdxmacro.backend import frame
 from tdxmacro.model import new_step
 from tdxmacro.player import Player
@@ -149,6 +149,52 @@ def test_tower_on_a_hill(tmp_path, height):
     p.run()
     plain, fixed = (math.dist(p.camera.spot(x, y, h), hill(game)) for h in (0, height))
     assert p.error == "" and plain > 100 * height and fixed < 2, p.logs
+
+
+class Lamps(FakeCamera):
+    """Map TDX mở ra còn tối, vài giây sau mới bật đèn: hiện ra hàng loạt vạch sáng, chỗ tối chỗ sáng khác hẳn lúc đầu."""
+
+    def __init__(self, clock, on, **view):
+        super().__init__(clock, **view)
+        rng = np.random.default_rng(4)
+        light = cv2.resize(rng.uniform(.05, .2, (14, 14)).astype(np.float32), (1600, 1600), interpolation=cv2.INTER_CUBIC)
+        self.on, self.dark, self.lit = on, (self.map * light[..., None]).astype(np.uint8), self.map
+        for x, y, dx, dy in rng.integers((0, 0, -9, -9), (1600, 1600, 10, 10), (1500, 4)).tolist():
+            cv2.line(self.lit, (x, y), (x + dx, y + dy), (255, 255, 255), 2)
+
+    def background_image(self):
+        self.map = self.dark if self.clock.now() < self.on else self.lit
+        return super().background_image()
+
+
+@pytest.mark.parametrize("on", [1e9, 30], ids=["dark", "lights-on"])
+def test_map_is_still_dark_when_it_opens(tmp_path, on):
+    made = Lamps(FakeClock(), on=0)
+    p = player(made, [], tmp_path)
+    p._prepare()
+    shot, spots = p.camera.snapshot(), (SPOT, (700, 430))
+    towers = [new_step("place", tower=n, key="1", x=x, y=y) for n, (x, y) in zip("AB", spots)]
+    game = Lamps(FakeClock(), on, yaw=40)
+    p = player(game, [CAMERA, towers[0], new_step("wait", seconds=40), towers[1]], tmp_path, shot)
+    p.run()
+    assert len(game.towers) == 2 and not any("chưa đúng" in line for line in p.logs), p.logs
+    for tower, spot in zip(game.towers, spots):
+        assert math.dist(made.to_screen(tower), spot) <= 5
+
+
+def test_closer_look_when_the_quick_one_fails(monkeypatch):
+    here, elsewhere = (frame(FakeCamera(FakeClock(), pitch=80, dist=100, seed=s)) for s in (1, 5))
+    mask = ui_mask(frame(FakeCamera(FakeClock(), pitch=45, dist=30)), here)
+    locator, real, looks = Locator(View(here, mask), mask), View.locate, []
+
+    def locate(self, other, tilt=False, fine=False):
+        looks.append(fine)
+        return real(self, other, tilt, fine) if fine else None
+    monkeypatch.setattr(View, "locate", locate)
+    assert locator.measure(here).good() and looks == [False, True]
+    looks.clear()
+    assert all(locator.measure(elsewhere) is None for _ in range(8))
+    assert looks.count(True) == 2       # lạc hẳn thì đừng lần nào cũng dò kỹ, máy yếu không kham nổi
 
 
 def test_wrong_map_stops_before_any_click(tmp_path):

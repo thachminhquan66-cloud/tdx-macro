@@ -246,7 +246,8 @@ class MapCanvas(QWidget):
     def _draw_mark(self, q, mark):
         at, chosen = self.place_of(mark), mark.name == self.selected
         draw_mark(q, at, mark, self.RADIUS + 2 * chosen, chosen)
-        text = "  ".join(filter(None, (mark.name if chosen else "", mark.levels)))
+        where = compass.direction(self.compass.polar(mark.x / REF[0], mark.y / REF[1])[0]) if chosen or self.rose else ""
+        text = "  ".join(filter(None, (mark.name if chosen else "", where, mark.levels)))
         if text:
             font = q.font()
             font.setPixelSize(12)
@@ -365,7 +366,7 @@ class MapEditor(QWidget):
             row.addWidget(b)
         row.addStretch()
         self.rose = QCheckBox("La bàn")
-        self.rose.setToolTip("Kéo tâm để dời mốc, kéo chữ N để xoay hướng Bắc")
+        self.rose.setToolTip("Hiện 8 hướng và hướng của từng trụ. Kéo tâm để dời mốc, kéo chữ N để xoay hướng Bắc")
         self.rose.toggled.connect(self._show_rose)
         row.addWidget(self.rose)
         return row

@@ -93,10 +93,11 @@ def test_understands_it_with_real_eyes():
     check_messy(game, recording)
 
 
-def test_positions_survive_camera_moves():
+@pytest.mark.parametrize("seed", [2, 3])
+def test_positions_survive_camera_moves(seed):
     """Xoay, nghiêng, zoom, đi lại giữa các lần đặt: toạ độ vẫn quy đúng về góc chuẩn."""
-    rng, spots = np.random.default_rng(2), []
-    game = TdxGame(FakeClock(), waves=3, wave_seconds=45, cash=99999, seed=2)
+    rng, spots = np.random.default_rng(seed), []
+    game = TdxGame(FakeClock(), waves=3, wave_seconds=45, cash=99999, seed=seed)
     start, macro = game.matrix(), still_macro()
     macro["camera"].update(reference=vision.encode_photo(frame(game), 88))
 

@@ -325,7 +325,8 @@ def test_prices_read_while_taking_the_picture(win):
     win.change(lambda m: plan.set_prices(m, [999, 500, None, 0, 75, None]))
     win.map.refresh()
     assert {k: v["cost"] for k, v in win.macro["loadout"].items()} == {"1": 250, "2": 500, "3": 400, "5": 75}
-    assert win.map.slots["2"].text() == "2  Đặt tên…\n500"
+    text = win.map.slots["2"].text()        # chữ dài ngắn tuỳ phông của máy nên chỉ so phần đầu
+    assert text.startswith("2  Đặt") and text.endswith("\n500")
 
 
 def test_rare_fields_are_folded():

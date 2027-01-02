@@ -49,7 +49,7 @@ bearing = atan2(dx, -dy) - north_offset_deg             0° = N, 90° = E
 hướng   = ["N","NE","E","SE","S","SW","W","NW"][ floor((bearing + 22.5) / 45) mod 8 ]
 ```
 
-Hướng Bắc mặc định là phía trên ảnh. TDX không có la bàn trong game nên đây là quy ước của người soạn, đổi được bằng cách bật **La bàn** rồi kéo chữ N.
+Hướng Bắc mặc định là phía trên ảnh. TDX không có la bàn trong game nên đây là quy ước của người soạn. Bật **La bàn** để thấy hướng của từng trụ, kéo tâm để dời mốc, kéo chữ N để xoay hướng Bắc.
 
 Hướng chỉ là nhãn cho người đọc. Vị trí luôn lấy theo (u, v), vì một hướng rộng 45° không đủ chính xác để đặt trụ.
 
@@ -58,7 +58,7 @@ Hướng chỉ là nhãn cho người đọc. Vị trí luôn lấy theo (u, v),
 **Lúc chơi, macro tự làm:**
 
 1. Chờ hình đứng yên, kéo camera xuống và thu nhỏ cho tới khi hình không đổi nữa.
-2. So hình với ảnh bản đồ để biết đang xoay bao nhiêu độ, zoom bao nhiêu, nhân vật đứng lệch bao xa.
+2. So hình với ảnh bản đồ để biết đang xoay bao nhiêu độ, zoom bao nhiêu, nhân vật đứng lệch bao xa. Map lúc mới mở còn tối, vài giây sau mới bật đèn: vẫn nhận ra được.
 3. Xoay ngang, tự đo độ nhạy chuột, tới khi lệch không quá 0,6°.
 4. Đo hai lần cách nhau 0,25 giây. Hai lần ra cùng kết quả thì mới tin.
 5. Phần lệch còn lại thì bù bằng phép tính. Trong trận, macro đo lại trước khi đặt và nâng trụ.
@@ -276,7 +276,7 @@ Hai chỗ khác với cách xoay (u, v) quanh `compass_origin`:
   | Xoay theo pixel quanh mốc đặt ở (500, 300) | 15 / 20 | 30 / 39 | 126 / 171 | 221 / 280 |
   | Chiếu qua mặt đất (cách đang dùng) | 0 | 0 | 0 | 0 |
 
-  Bảng này tính bằng công thức camera của Roblox với góc dọc 80° và góc nhìn 70°, trên 7 điểm rải khắp ảnh.
+  Bảng này tính bằng công thức camera của Roblox với góc dọc 80° và góc nhìn 70°, trên 7 điểm rải khắp ảnh. Kết quả đo trên hình TDX thật nằm ở [mục 5](#5-đã-kiểm-chứng-tới-đâu).
 
 - **Tâm xoay là chỗ nhân vật đứng, không phải `compass_origin`.** Camera Roblox luôn xoay quanh nhân vật. Mốc la bàn chỉ dùng để gắn nhãn hướng và tính `polar_from_origin`. Để mặc định (0.5, 0.5) thì hai tâm trùng nhau.
 
@@ -423,10 +423,28 @@ click.ok        # True; False thì đừng đặt trụ ở đây
 
 ## 5. Đã kiểm chứng tới đâu
 
+### Trên hình TDX thật
+
+Lấy từ video một trận thật, đoạn người chơi xoay camera ở góc từ trên xuống. Vị trí đúng suy ra từ vài trăm điểm khớp giữa hai khung hình, còn mỗi cách tính chỉ được biết góc xoay. Mỗi ô là độ lệch trung bình / lớn nhất của 20 điểm rải khắp ảnh, tính bằng pixel trên khung 1280×720.
+
+| Camera xoay | Xoay thẳng (u, v) | Xoay theo pixel quanh giữa ảnh | Xoay theo pixel quanh mốc (500, 300) | Chiếu qua mặt đất |
+|---|---|---|---|---|
+| 8,4° | 25 / 46 | 5 / 11 | 25 / 31 | 0,8 / 1,4 |
+| 14,8° | 44 / 81 | 9 / 21 | 43 / 55 | 1,3 / 2,3 |
+| 30,6° | 89 / 163 | 20 / 49 | 87 / 115 | 2,8 / 6,9 |
+
+Trong đoạn đó zoom đo được luôn là 100%, tâm xoay không rời giữa màn hình quá 1,5 pixel. Như vậy góc dọc 80°, góc nhìn 70° và tâm xoay ở chỗ nhân vật là đúng với game.
+
+- **Map còn tối.** Map mở ra khoảng 5 giây mới bật đèn. Lúc còn tối, macro vẫn nhận ra map dựa vào ảnh chụp lúc sáng, góc đo được lệch vài pixel ở rìa. Đèn bật rồi thì sai số dưới 1 pixel.
+- **Nhận nhầm map.** So với 771 ảnh của những trận khác, không ảnh nào bị nhận nhầm.
+
+### Bằng test tự động
+
 `tests/test_compass.py` so công thức với một camera giả lập viết theo cách khác. `tests/test_camera.py` cho macro tự căn từ nhiều hướng, độ nhạy chuột, FPS, tỉ lệ cửa sổ rồi kiểm tra trụ rơi đúng chỗ, và kiểm tra rằng `to_click` với đường đi thật trong app ra cùng một điểm. `tests/test_plan_run.py` chơi trọn kế hoạch trên một TDX giả.
 
-Còn lại những điều chỉ game thật mới trả lời được:
+### Còn phải thử trong game
 
-- Sai số của việc đo góc nhìn trên map thật, nhất là map ít chi tiết hoặc có nhiều vật cao.
+- Cả trận từ đầu tới cuối: app mới chạy trọn trận trên TDX giả, chưa chạy trong TDX thật.
+- Các map khác. Số đo ở trên chỉ lấy từ một map; map ít chi tiết hoặc có nhiều vật cao có thể kém hơn.
 - Ảnh bản đồ chỉ rộng bằng một màn hình lúc thu nhỏ hết cỡ. Muốn đặt trụ ngoài vùng đó thì ghi bằng F9, hoặc sửa (u, v) trong file.
 - Chạy ngầm bằng window message: Roblox thường bỏ qua, nên đây vẫn là tính năng thử nghiệm.
